@@ -100,7 +100,7 @@ def check_market_setup():
                 f"🎯 *Suggested Strike:* {atm_strike} CE\n"
                 f"🛑 *Option SL:* {OPTION_SL} pts\n"
                 f"💰 *Option Target:* {OPTION_TARGET} pts (1:2)\n"
-                f"⏳ *Time Exit:* 15 mins (3 candles)\n"
+                f"⏳ *Time Exit:* 30 mins (6 candles)\n"
                 f"📊 *Logic:* Swing High Breakout + EMA20>50 + RSI ({rsi:.1f})"
             )
             send_telegram_alert(msg)
@@ -121,7 +121,7 @@ def check_market_setup():
                 f"🎯 *Suggested Strike:* {atm_strike} PE\n"
                 f"🛑 *Option SL:* {OPTION_SL} pts\n"
                 f"💰 *Option Target:* {OPTION_TARGET} pts (1:2)\n"
-                f"⏳ *Time Exit:* 15 mins (3 candles)\n"
+                f"⏳ *Time Exit:* 30 mins (6 candles)\n"
                 f"📊 *Logic:* Swing Low Breakdown + EMA20<50 + RSI ({rsi:.1f})"
             )
             send_telegram_alert(msg)
