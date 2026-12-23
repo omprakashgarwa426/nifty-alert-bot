@@ -10,8 +10,9 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 def send_telegram(msg):
     if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-        url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
-        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"})
+        base_url = "https://" + "api.telegram.org" + "/bot"
+        url = f"{base_url}{TELEGRAM_BOT_TOKEN}/sendMessage"
+        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=15)
 
 # 2 सितंबर 2025 से मंगलवार एक्सपायरी शुरू हुई थी
 START_DATE = "2025-09-02"
@@ -25,7 +26,11 @@ if isinstance(nifty.columns, pd.MultiIndex):
 if isinstance(vix.columns, pd.MultiIndex):
     vix.columns = vix.columns.get_level_values(0)
 
-nifty.index = nifty.index.tz_convert("Asia/Kolkata")
+if nifty.index.tz is None:
+    nifty.index = nifty.index.tz_localize("Asia/Kolkata")
+else:
+    nifty.index = nifty.index.tz_convert("Asia/Kolkata")
+
 vix.index = pd.to_datetime(vix.index).date
 
 LOT_SIZE = 65
@@ -44,7 +49,11 @@ for i, d in enumerate(dates):
             continue
         
         # VIX चेक (< 18)
-        day_vix = vix.loc[d]["Close"] if d in vix.index else 15.0
+        if d in vix.index:
+            day_vix = float(np.squeeze(vix.loc[d]["Close"]))
+        else:
+            day_vix = 15.0
+
         if day_vix >= 18.0:
             continue
 
@@ -61,14 +70,13 @@ for i, d in enumerate(dates):
         short_dist = 350
         hedge_dist = 350
         
-        # ब्लैक-स्कोल्स / एम्पीरिकल प्रीमियम अनुमान (VIX के आधार पर)
+        # VIX के आधार पर प्रीमियम अनुमान
         iv = day_vix / 100.0
         t_entry = 6.0 / 365.0
         est_credit = round(spot_entry * iv * np.sqrt(t_entry) * 0.42, 2)
         est_credit = max(est_credit, 55.0)
         
         max_profit = est_credit * LOT_SIZE
-        target_profit = max_profit * TARGET_PCT
         max_sl = max_profit * SL_PCT
         
         trade_pnl = 0
@@ -90,7 +98,7 @@ for i, d in enumerate(dates):
             final_move = abs(spot_exit - spot_entry)
             
             if final_move <= short_dist:
-                # सोमवार 3:00 PM तक ~65-75% प्रीमियम गल जाता है
+                # सोमवार 3:00 PM तक ~68% प्रीमियम गल जाता है (60% टारगेट कैप)
                 captured = min(est_credit * 0.68, est_credit * TARGET_PCT)
                 trade_pnl = captured * LOT_SIZE
                 status = "TARGET/EXIT"
@@ -113,7 +121,7 @@ avg_win = np.mean([r for r in results if r > 0]) if wins > 0 else 0
 avg_loss = np.mean([r for r in results if r <= 0]) if losses > 0 else 0
 net_total = sum(results)
 
-cum_pnl = np.cumsum(results)
+cum_pnl = np.cumsum(results) if len(results) > 0 else np.array([0])
 peak = np.maximum.accumulate(cum_pnl)
 drawdown = min(cum_pnl - peak) if len(cum_pnl) > 0 else 0
 
