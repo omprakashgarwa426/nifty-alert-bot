@@ -10,23 +10,25 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 def send_telegram(message):
-    url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
+    base = "https://telegram.org"
+    url = base + str(TELEGRAM_TOKEN) + "/sendMessage"
     payload = {
         "chat_id": CHAT_ID,
         "text": message,
         "parse_mode": "Markdown"
     }
-    requests.post(url, json=payload)
+    r = requests.post(url, json=payload)
+    r.raise_for_status()
 
 def get_market_filters():
     try:
         vix_df = yf.download("^INDIAVIX", period="5d", interval="1d", progress=False)
-        vix = round(float(vix_df["Close"].iloc[-1]), 2)
+        vix = round(float(vix_df["Close"].squeeze().iloc[-1]), 2)
         
         nifty_df = yf.download("^NSEI", period="5d", interval="15m", progress=False)
-        high = nifty_df["High"]
-        low = nifty_df["Low"]
-        close = nifty_df["Close"]
+        high = nifty_df["High"].squeeze()
+        low = nifty_df["Low"].squeeze()
+        close = nifty_df["Close"].squeeze()
         
         tr1 = high - low
         tr2 = (high - close.shift()).abs()
@@ -49,19 +51,24 @@ def get_market_filters():
         return None, None
 
 def fetch_nse_option_chain():
+    home_url = "https://nseindia.com"
+    api_url = home_url + "/api/option-chain-indices?symbol=NIFTY"
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br"
+        "Referer": home_url + "/option-chain"
     }
     session = requests.Session()
-    for _ in range(3):
+    for _ in range(4):
         try:
-            session.get("https://nseindia.com", headers=headers, timeout=10)
+            session.get(home_url, headers=headers, timeout=10)
             time.sleep(2)
-            resp = session.get("https://nseindia.com", headers=headers, timeout=10)
+            resp = session.get(api_url, headers=headers, timeout=10)
             if resp.status_code == 200:
-                return resp.json()
+                data = resp.json()
+                if "records" in data:
+                    return data
         except Exception:
             time.sleep(2)
     return None
@@ -87,7 +94,7 @@ def run_bot():
     
     data = fetch_nse_option_chain()
     if not data:
-        send_telegram("⚠️ *Iron Condor Alert:* NSE से Option Chain डेटा नहीं मिल पाया। 5 मिनट बाद दोबारा मैन्युअल रन करें।")
+        send_telegram("⚠️ *Iron Condor Alert:* NSE से Option Chain डेटा नहीं मिल पाया (GitHub सर्वर ब्लॉक के कारण)। 2 मिनट बाद दोबारा चलाएं।")
         return
 
     records = data["records"]
