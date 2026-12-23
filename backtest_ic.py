@@ -42,17 +42,6 @@ def run_backtest():
     vix_series = vix_df["Close"].squeeze()
     vix_series.index = pd.to_datetime(vix_series.index).date
     
-    df_15m = nifty.resample("15min").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
-    high, low, close = df_15m["High"], df_15m["Low"], df_15m["Close"]
-    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
-    atr = tr.rolling(14).mean()
-    plus_dm = (high - high.shift()).where(((high - high.shift()) > (low.shift() - low)) & ((high - high.shift()) > 0), 0.0)
-    minus_dm = (low.shift() - low).where(((low.shift() - low) > (high - high.shift())) & ((low.shift() - low) > 0), 0.0)
-    p_di = 100 * plus_dm.rolling(14).mean() / atr
-    m_di = 100 * minus_dm.rolling(14).mean() / atr
-    dx = 100 * ((p_di - m_di).abs() / (p_di + m_di))
-    df_15m["ADX"] = dx.rolling(14).mean()
-    
     dates = sorted(list(set(nifty.index.date)))
     results = []
     r = 0.07
@@ -79,19 +68,17 @@ def run_backtest():
         prev_vix_dates = [vd for vd in vix_series.index if vd <= d]
         vix = float(vix_series[prev_vix_dates[-1]]) if prev_vix_dates else 14.0
         
-        adx_bars = df_15m[df_15m.index <= entry_time]["ADX"].dropna()
-        adx = float(adx_bars.iloc[-1]) if len(adx_bars) > 0 else 18.0
-        
-        if vix >= 16.0 or adx >= 22.0:
+        if vix >= 18.0:
             continue
             
         spot_entry = float(day_df.loc[entry_time, "Close"])
         sigma = max(vix / 100.0, 0.10)
         T_start = max(days_to_exp + 0.25, 0.25) / 365.0
         
-        sell_target = 18.0 if is_expiry else 32.0
-        buy_target = 3.0 if is_expiry else 6.0
-        sl_pct = 0.75 if is_expiry else 0.45
+        # Improved Strike & SL parameters
+        sell_target = 14.0 if is_expiry else 24.0
+        buy_target = 2.5 if is_expiry else 5.0
+        sl_pct = 0.90 if is_expiry else 0.80
         
         atm = round(spot_entry / 50) * 50
         ce_strikes = [atm + i * 50 for i in range(1, 35)]
@@ -109,6 +96,9 @@ def run_backtest():
         b_ce_k, b_ce_in = pick(ce_strikes, buy_target, "CE")
         s_pe_k, s_pe_in = pick(pe_strikes, sell_target, "PE")
         b_pe_k, b_pe_in = pick(pe_strikes, buy_target, "PE")
+        
+        net_credit_in = (s_ce_in + s_pe_in) - (b_ce_in + b_pe_in)
+        target_profit_pts = net_credit_in * 0.60  # Book at 60% of max profit
         
         ce_sl = s_ce_in * (1 + sl_pct)
         pe_sl = s_pe_in * (1 + sl_pct)
@@ -150,6 +140,13 @@ def run_backtest():
             last_c = s_c
             last_T = T_now
             
+            # Check Overall 60% Profit Target
+            b_ce_curr = bs_price(s_c, b_ce_k, T_now, r, sigma, "CE")
+            b_pe_curr = bs_price(s_c, b_pe_k, T_now, r, sigma, "PE")
+            curr_pts = (s_ce_in - s_ce_out) + (s_pe_in - s_pe_out) + (b_ce_curr - b_ce_in) + (b_pe_curr - b_pe_in)
+            if curr_pts >= target_profit_pts:
+                break
+            
         b_ce_out = bs_price(last_c, b_ce_k, last_T, r, sigma, "CE")
         b_pe_out = bs_price(last_c, b_pe_k, last_T, r, sigma, "PE")
         
@@ -174,15 +171,15 @@ def run_backtest():
     max_dd = round(float(np.min(cum - peak)), 2)
 
     report = (
-        f"📊 *IRON CONDOR 60-DAY BACKTEST*\n"
-        f"_(VIX < 16 & ADX < 22 फ़िल्टर के साथ)_\n\n"
+        f"📊 *IRON CONDOR 60-DAY BACKTEST (V2)*\n"
+        f"_(₹24 Sell | +80% SL | 60% Target)_\n\n"
         f"• *कुल ट्रेड दिन:* `{total_trades}`\n"
         f"• *Win / Loss:* `{wins}W` / `{losses}L`\n"
         f"• *Win Rate:* *{win_rate}%*\n"
         f"• *औसत मुनाफा (Win):* `+₹{avg_win}`\n"
         f"• *औसत नुकसान (Loss):* `₹{avg_loss}`\n"
         f"• *Max Drawdown:* `₹{max_dd}`\n"
-        f"• *Net Profit (₹160/दिन ब्रोकरेज काटकर):* *₹{net_profit}*"
+        f"• *Net Profit (ब्रोकरेज काटकर):* *₹{net_profit}*"
     )
     send_telegram(report)
 
