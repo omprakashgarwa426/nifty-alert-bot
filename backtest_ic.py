@@ -9,9 +9,9 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 def send_telegram(message):
-    host = "api.telegram.org"
-    url = f"https://{host}/bot{TELEGRAM_TOKEN}/sendMessage"
-    requests.post(url, json={"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"})
+    url = "https://" + "api." + "telegram.org/bot" + str(TELEGRAM_TOKEN) + "/sendMessage"
+    r = requests.post(url, json={"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"})
+    r.raise_for_status()
 
 def norm_cdf(x):
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
@@ -26,27 +26,32 @@ def bs_price(S, K, T, r, sigma, opt_type):
     else:
         return K * math.exp(-r * T) * norm_cdf(-d2) - S * norm_cdf(-d1)
 
+def clean_df(df):
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df
+
 def run_backtest():
-    nifty = yf.download("^NSEI", period="60d", interval="5m", progress=False)
-    vix_df = yf.download("^INDIAVIX", period="65d", interval="1d", progress=False)
+    nifty = clean_df(yf.download("^NSEI", period="60d", interval="5m", progress=False))
+    vix_df = clean_df(yf.download("^INDIAVIX", period="65d", interval="1d", progress=False))
     
+    if nifty.index.tz is None:
+        nifty.index = nifty.index.tz_localize("UTC")
     nifty.index = nifty.index.tz_convert("Asia/Kolkata")
+    
     vix_series = vix_df["Close"].squeeze()
     vix_series.index = pd.to_datetime(vix_series.index).date
     
     df_15m = nifty.resample("15min").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
-    high, low, close = df_15m["High"].squeeze(), df_15m["Low"].squeeze(), df_15m["Close"].squeeze()
+    high, low, close = df_15m["High"], df_15m["Low"], df_15m["Close"]
     tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
     atr = tr.rolling(14).mean()
     plus_dm = (high - high.shift()).where(((high - high.shift()) > (low.shift() - low)) & ((high - high.shift()) > 0), 0.0)
     minus_dm = (low.shift() - low).where(((low.shift() - low) > (high - high.shift())) & ((low.shift() - low) > 0), 0.0)
-    dx = 100 * ((100 * plus_dm.rolling(14).mean() / atr - 100 * minus_dm.rolling(14).mean() / atr).abs() /
-                (100 * plus_dm.rolling(14).mean() / atr + 100 * minus_dm.rolling(14).mean() / atr))
+    p_di = 100 * plus_dm.rolling(14).mean() / atr
+    m_di = 100 * minus_dm.rolling(14).mean() / atr
+    dx = 100 * ((p_di - m_di).abs() / (p_di + m_di))
     df_15m["ADX"] = dx.rolling(14).mean()
-    
-    nifty_close = nifty["Close"].squeeze()
-    nifty_high = nifty["High"].squeeze()
-    nifty_low = nifty["Low"].squeeze()
     
     dates = sorted(list(set(nifty.index.date)))
     results = []
@@ -55,11 +60,8 @@ def run_backtest():
     brokerage_per_day = 160.0
     
     for d in dates:
-        day_mask = (nifty.index.date == d)
-        day_close = nifty_close[day_mask]
-        day_high = nifty_high[day_mask]
-        day_low = nifty_low[day_mask]
-        if len(day_close) < 20:
+        day_df = nifty[nifty.index.date == d]
+        if len(day_df) < 20:
             continue
             
         weekday = d.weekday()
@@ -69,10 +71,10 @@ def run_backtest():
         entry_str = "09:45" if is_expiry else "09:30"
         exit_str = "15:00" if is_expiry else "15:15"
         
-        entry_bars = [t for t in day_close.index if t.strftime("%H:%M") >= entry_str]
-        if not entry_bars:
+        entry_bars = day_df[day_df.index.strftime("%H:%M") >= entry_str]
+        if len(entry_bars) == 0:
             continue
-        entry_time = entry_bars[0]
+        entry_time = entry_bars.index[0]
         
         prev_vix_dates = [vd for vd in vix_series.index if vd <= d]
         vix = float(vix_series[prev_vix_dates[-1]]) if prev_vix_dates else 14.0
@@ -83,7 +85,7 @@ def run_backtest():
         if vix >= 16.0 or adx >= 22.0:
             continue
             
-        spot_entry = float(day_close[entry_time])
+        spot_entry = float(day_df.loc[entry_time, "Close"])
         sigma = max(vix / 100.0, 0.10)
         T_start = max(days_to_exp + 0.25, 0.25) / 365.0
         
@@ -114,28 +116,32 @@ def run_backtest():
         ce_active, pe_active = True, True
         s_ce_out, s_pe_out = s_ce_in, s_pe_in
         
-        trade_bars = [t for t in day_close.index if entry_time < t <= day_close.index[-1] and t.strftime("%H:%M") <= exit_str]
-        total_bars = max(len(trade_bars), 1)
+        trade_df = day_df[(day_df.index > entry_time) & (day_df.index.strftime("%H:%M") <= exit_str)]
+        total_bars = max(len(trade_df), 1)
         
-        for idx, t in enumerate(trade_bars):
+        if total_bars == 0:
+            continue
+            
+        last_c = spot_entry
+        last_T = T_start
+        
+        for idx, (t, row) in enumerate(trade_df.iterrows()):
             frac = (idx + 1) / total_bars
             T_now = max(T_start - (0.25 / 365.0) * frac, 0.0001)
             
-            s_high = float(day_high[t])
-            s_low = float(day_low[t])
-            s_c = float(day_close[t])
+            s_high = float(row["High"])
+            s_low = float(row["Low"])
+            s_c = float(row["Close"])
             
             if ce_active:
-                p_ce_worst = bs_price(s_high, s_ce_k, T_now, r, sigma, "CE")
-                if p_ce_worst >= ce_sl:
+                if bs_price(s_high, s_ce_k, T_now, r, sigma, "CE") >= ce_sl:
                     s_ce_out = ce_sl
                     ce_active = False
                 else:
                     s_ce_out = bs_price(s_c, s_ce_k, T_now, r, sigma, "CE")
                     
             if pe_active:
-                p_pe_worst = bs_price(s_low, s_pe_k, T_now, r, sigma, "PE")
-                if p_pe_worst >= pe_sl:
+                if bs_price(s_low, s_pe_k, T_now, r, sigma, "PE") >= pe_sl:
                     s_pe_out = pe_sl
                     pe_active = False
                 else:
@@ -143,9 +149,6 @@ def run_backtest():
                     
             last_c = s_c
             last_T = T_now
-            
-        if not trade_bars:
-            continue
             
         b_ce_out = bs_price(last_c, b_ce_k, last_T, r, sigma, "CE")
         b_pe_out = bs_price(last_c, b_pe_k, last_T, r, sigma, "PE")
@@ -163,8 +166,8 @@ def run_backtest():
     losses = total_trades - wins
     win_rate = round((wins / total_trades) * 100, 2)
     net_profit = round(sum(results), 2)
-    avg_win = round(np.mean([x for x in results if x > 0]), 2) if wins > 0 else 0
-    avg_loss = round(np.mean([x for x in results if x <= 0]), 2) if losses > 0 else 0
+    avg_win = round(float(np.mean([x for x in results if x > 0])), 2) if wins > 0 else 0
+    avg_loss = round(float(np.mean([x for x in results if x <= 0])), 2) if losses > 0 else 0
     
     cum = np.cumsum(results)
     peak = np.maximum.accumulate(cum)
