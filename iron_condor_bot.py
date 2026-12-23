@@ -4,7 +4,6 @@ import datetime
 import pytz
 import requests
 import yfinance as yf
-from scipy.stats import norm
 
 # Telegram Credentials from GitHub Secrets
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -13,12 +12,14 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 IST = pytz.timezone("Asia/Kolkata")
 LOT_SIZE = 65  # Nifty Lot Size
 
+def norm_cdf(x):
+    return (1.0 + math.erf(x / math.sqrt(2.0))) / 2.0
+
 def send_telegram_message(message):
     if not BOT_TOKEN or not CHAT_ID:
         print("Telegram credentials missing!")
         return
-        url = "https://" + "api.telegram.org/bot" + str(BOT_TOKEN) + "/sendMessage"
-
+    url = "https://" + "api.telegram.org/bot" + str(BOT_TOKEN) + "/sendMessage"
     payload = {
         "chat_id": CHAT_ID,
         "text": message,
@@ -33,9 +34,9 @@ def black_scholes_price(S, K, T, r, sigma, option_type="CE"):
     d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
     d2 = d1 - sigma * math.sqrt(T)
     if option_type == "CE":
-        return S * norm.cdf(d1) - K * math.exp(-r * T) * norm.cdf(d2)
+        return S * norm_cdf(d1) - K * math.exp(-r * T) * norm_cdf(d2)
     else:
-        return K * norm.cdf(-d2) * math.exp(-r * T) - S * norm.cdf(-d1)
+        return K * norm_cdf(-d2) * math.exp(-r * T) - S * norm_cdf(-d1)
 
 def get_next_tuesday_expiry(now):
     # Weekday: Monday=0, Tuesday=1, Wednesday=2, Thursday=3, Friday=4
