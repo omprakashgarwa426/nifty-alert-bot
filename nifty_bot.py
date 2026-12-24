@@ -21,7 +21,7 @@ def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
         print("Telegram credentials missing!")
         return
-    url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
+    url = "https://api.telegram.org/bot" + str(BOT_TOKEN) + "/sendMessage"
     payload = {"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"}
     try:
         requests.post(url, json=payload, timeout=10)
