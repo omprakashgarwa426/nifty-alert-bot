@@ -66,10 +66,28 @@ if isinstance(df.columns, pd.MultiIndex):
     df.columns = df.columns.get_level_values(0)
 
 df.index = df.index.tz_convert("Asia/Kolkata")
+
+# 5-Minute Indicators
 df['EMA20'] = df['Close'].ewm(span=20, adjust=False).mean()
 df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
 df['RSI'] = calculate_rsi(df['Close'], 14)
 df = add_supertrend(df, period=10, multiplier=3)
+
+# 15-Minute Resampled Data & Indicators (No Look-Ahead Bias)
+df_15m = df.resample('15min', offset='15min').agg({
+    'Open': 'first',
+    'High': 'max',
+    'Low': 'min',
+    'Close': 'last'
+}).dropna()
+
+df_15m['EMA20_15M'] = df_15m['Close'].ewm(span=20, adjust=False).mean()
+df_15m['EMA50_15M'] = df_15m['Close'].ewm(span=50, adjust=False).mean()
+df_15m['TREND_15M'] = np.where(df_15m['EMA20_15M'] > df_15m['EMA50_15M'], 1, -1)
+
+# Shift by 1 so each 5m bar only sees the LAST COMPLETED 15m candle
+df_15m['TREND_15M_COMPLETED'] = df_15m['TREND_15M'].shift(1)
+df = pd.merge_asof(df, df_15m[['TREND_15M_COMPLETED']], left_index=True, right_index=True, direction='backward')
 
 def run_backtest(min_ema_gap):
     trades = []
@@ -78,8 +96,12 @@ def run_backtest(min_ema_gap):
         row = df.iloc[i]
         ts = df.index[i]
         
-        # Trading hours filter: 9:30 AM to 2:45 PM (skip 11:00 AM to 1:59 PM)
+        # Trading hours filter: 9:30 AM to 2:45 PM
         if not ((ts.hour == 9 and ts.minute >= 30) or (10 <= ts.hour <= 13) or (ts.hour == 14 and ts.minute <= 45)):
+            i += 1
+            continue
+            
+        if pd.isna(row['TREND_15M_COMPLETED']):
             i += 1
             continue
             
@@ -87,6 +109,7 @@ def run_backtest(min_ema_gap):
         open_p, high_p, low_p, close_p = float(row['Open']), float(row['High']), float(row['Low']), float(row['Close'])
         ema20, ema50, rsi = float(row['EMA20']), float(row['EMA50']), float(row['RSI'])
         st_dir = int(row['ST_DIR'])
+        trend_15m = int(row['TREND_15M_COMPLETED'])
         
         if abs(ema20 - ema50) < min_ema_gap:
             i += 1
@@ -102,9 +125,11 @@ def run_backtest(min_ema_gap):
         swing_low = float(prev_3['Low'].min())
         
         signal = None
-        if close_p > open_p and close_p > swing_high and ema20 > ema50 and st_dir == 1 and body_ratio >= MIN_BODY_RATIO and 50 <= rsi <= 75:
+        if (close_p > open_p and close_p > swing_high and ema20 > ema50 and 
+            st_dir == 1 and trend_15m == 1 and body_ratio >= MIN_BODY_RATIO and 50 <= rsi <= 75):
             signal = "CE"
-        elif close_p < open_p and close_p < swing_low and ema20 < ema50 and st_dir == -1 and body_ratio >= MIN_BODY_RATIO and 25 <= rsi <= 45:
+        elif (close_p < open_p and close_p < swing_low and ema20 < ema50 and 
+              st_dir == -1 and trend_15m == -1 and body_ratio >= MIN_BODY_RATIO and 25 <= rsi <= 45):
             signal = "PE"
             
         if signal:
@@ -149,12 +174,13 @@ def run_backtest(min_ema_gap):
 
 print(f"{'EMA Gap':<10} | {'Trades':<8} | {'Win Rate':<10} | {'Net Profit (Rs)':<15}")
 print("-" * 52)
+last_10 = []
 for gap in [0, 10, 15, 20]:
     tt, wr, pnl, trade_list = run_backtest(gap)
     print(f"{gap:<10} | {tt:<8} | {wr:>7.2f}% | {pnl:>14,.2f}")
     if gap == 15:
         last_10 = trade_list[-10:]
 
-print("\nLast 10 Trades (EMA Gap 15 + Supertrend):")
+print("\nLast 10 Trades (EMA Gap 15 + Supertrend + 15m MTF):")
 for t in last_10:
     print(f"{t[0]} | {t[1]} | Spot: {t[2]} | PnL: {t[3]}")
