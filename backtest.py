@@ -1,72 +1,112 @@
 import yfinance as yf
 import pandas as pd
+import numpy as np
 
-SYMBOL = "^NSEI"
+# Strategy & Risk Constants
 LOT_SIZE = 65
 OPTION_SL = 15
 OPTION_TARGET = 30
-BROKERAGE_PER_TRADE = 50
-HOLD_CANDLES = 6
+HOLD_CANDLES = 6          # 30 mins (6 candles of 5-min)
+BROKERAGE_PER_TRADE = 50  # Rs 50 per trade
+MIN_BODY_RATIO = 0.60
 
 def calculate_rsi(series, period=14):
     delta = series.diff()
-    gain = delta.where(delta > 0, 0).ewm(alpha=1/period, adjust=False).mean()
-    loss = (-delta.where(delta < 0, 0)).ewm(alpha=1/period, adjust=False).mean()
-    rs = gain / loss
+    gain = delta.clip(lower=0)
+    loss = -1 * delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
 
+def add_supertrend(df, period=10, multiplier=3):
+    high = df['High']
+    low = df['Low']
+    close = df['Close']
+    
+    tr1 = high - low
+    tr2 = (high - close.shift(1)).abs()
+    tr3 = (low - close.shift(1)).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    
+    hl2 = (high + low) / 2
+    upperband = hl2 + (multiplier * atr)
+    lowerband = hl2 - (multiplier * atr)
+    
+    st_dir = [1] * len(df)
+    final_ub = upperband.copy()
+    final_lb = lowerband.copy()
+    
+    for i in range(1, len(df)):
+        if close.iloc[i-1] <= final_ub.iloc[i-1]:
+            final_ub.iloc[i] = min(upperband.iloc[i], final_ub.iloc[i-1])
+        else:
+            final_ub.iloc[i] = upperband.iloc[i]
+            
+        if close.iloc[i-1] >= final_lb.iloc[i-1]:
+            final_lb.iloc[i] = max(lowerband.iloc[i], final_lb.iloc[i-1])
+        else:
+            final_lb.iloc[i] = lowerband.iloc[i]
+            
+        if st_dir[i-1] == 1 and close.iloc[i] < final_lb.iloc[i]:
+            st_dir[i] = -1
+        elif st_dir[i-1] == -1 and close.iloc[i] > final_ub.iloc[i]:
+            st_dir[i] = 1
+        else:
+            st_dir[i] = st_dir[i-1]
+            
+    df['ST_DIR'] = st_dir
+    return df
+
 print("Fetching last 60 days of 5-minute Nifty data...")
-df = yf.download(SYMBOL, period="60d", interval="5m", progress=False)
-if df.empty:
-    print("Data download failed!")
-    exit()
+df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
 
 if isinstance(df.columns, pd.MultiIndex):
     df.columns = df.columns.get_level_values(0)
 
-if df.index.tz is None:
-    df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata')
-else:
-    df.index = df.index.tz_convert('Asia/Kolkata')
-
+df.index = df.index.tz_convert("Asia/Kolkata")
 df['EMA20'] = df['Close'].ewm(span=20, adjust=False).mean()
 df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
 df['RSI'] = calculate_rsi(df['Close'], 14)
+df = add_supertrend(df, period=10, multiplier=3)
 
-def run_backtest(min_ema_gap=0):
+def run_backtest(min_ema_gap):
     trades = []
-    i = 55
-    while i < len(df) - (HOLD_CANDLES + 1):
+    i = 50
+    while i < len(df) - HOLD_CANDLES - 1:
         row = df.iloc[i]
         ts = df.index[i]
-
+        
+        # Trading hours filter: 9:30 AM to 2:45 PM (skip 11:00 AM to 1:59 PM)
         if not ((ts.hour == 9 and ts.minute >= 30) or (10 <= ts.hour <= 13) or (ts.hour == 14 and ts.minute <= 45)):
             i += 1
             continue
-
+            
         prev_3 = df.iloc[i-3:i]
         open_p, high_p, low_p, close_p = float(row['Open']), float(row['High']), float(row['Low']), float(row['Close'])
         ema20, ema50, rsi = float(row['EMA20']), float(row['EMA50']), float(row['RSI'])
-
+        st_dir = int(row['ST_DIR'])
+        
         if abs(ema20 - ema50) < min_ema_gap:
             i += 1
             continue
-
+            
         candle_range = high_p - low_p
         if candle_range == 0:
             i += 1
             continue
-
+            
         body_ratio = abs(close_p - open_p) / candle_range
         swing_high = float(prev_3['High'].max())
         swing_low = float(prev_3['Low'].min())
-
+        
         signal = None
-        if close_p > open_p and body_ratio >= 0.60 and close_p > swing_high and close_p > ema20 and ema20 > ema50 and 50 <= rsi <= 75:
+        if close_p > open_p and close_p > swing_high and ema20 > ema50 and st_dir == 1 and body_ratio >= MIN_BODY_RATIO and 50 <= rsi <= 75:
             signal = "CE"
-        elif close_p < open_p and body_ratio >= 0.60 and close_p < swing_low and close_p < ema20 and ema20 < ema50 and 25 <= rsi <= 45:
+        elif close_p < open_p and close_p < swing_low and ema20 < ema50 and st_dir == -1 and body_ratio >= MIN_BODY_RATIO and 25 <= rsi <= 45:
             signal = "PE"
-
+            
         if signal:
             outcome_pts = 0
             exit_step = HOLD_CANDLES
@@ -94,28 +134,27 @@ def run_backtest(min_ema_gap=0):
                 exit_close = float(df.iloc[i + HOLD_CANDLES]['Close'])
                 spot_diff = (exit_close - close_p) if signal == "CE" else (close_p - exit_close)
                 outcome_pts = spot_diff * 0.5
-
+                
             net_pnl = (outcome_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
             trades.append((ts, signal, round(close_p, 2), round(net_pnl, 2)))
             i += exit_step
         else:
             i += 1
-
+            
     total_trades = len(trades)
     wins = len([t for t in trades if t[3] > 0])
     win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
     total_pnl = sum([t[3] for t in trades])
     return total_trades, win_rate, total_pnl, trades
 
-print(f"\n{'EMA Gap':<10} | {'Trades':<8} | {'Win Rate':<10} | {'Net Profit (Rs)':<15}")
+print(f"{'EMA Gap':<10} | {'Trades':<8} | {'Win Rate':<10} | {'Net Profit (Rs)':<15}")
 print("-" * 52)
-last_10 = []
 for gap in [0, 10, 15, 20]:
-    t, wr, pnl, trade_list = run_backtest(gap)
-    print(f"{gap:<10} | {t:<8} | {wr:>7.2f}%  | {pnl:>14,.2f}")
+    tt, wr, pnl, trade_list = run_backtest(gap)
+    print(f"{gap:<10} | {tt:<8} | {wr:>7.2f}% | {pnl:>14,.2f}")
     if gap == 15:
         last_10 = trade_list[-10:]
 
-print("\nLast 10 Trades (EMA Gap 15):")
-for tr in last_10:
-    print(f"{tr[0]} | {tr[1]} | Spot: {tr[2]} | PnL: {tr[3]}")
+print("\nLast 10 Trades (EMA Gap 15 + Supertrend):")
+for t in last_10:
+    print(f"{t[0]} | {t[1]} | Spot: {t[2]} | PnL: {t[3]}")
