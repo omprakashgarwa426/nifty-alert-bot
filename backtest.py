@@ -7,11 +7,12 @@ OPTION_SL = 15
 OPTION_TARGET = 30
 BROKERAGE_PER_TRADE = 50
 HOLD_CANDLES = 6
+MIN_CANDLE_PTS = 15  # Kam se kam 15 point ki breakout candle zaroori
 
 def calculate_rsi(series, period=14):
     delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+    gain = delta.where(delta > 0, 0).ewm(alpha=1/period, adjust=False).mean()
+    loss = (-delta.where(delta < 0, 0)).ewm(alpha=1/period, adjust=False).mean()
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
@@ -53,7 +54,7 @@ def run_backtest(min_ema_gap=0):
             continue
 
         candle_range = high_p - low_p
-        if candle_range == 0:
+        if candle_range < MIN_CANDLE_PTS:
             i += 1
             continue
 
@@ -64,7 +65,7 @@ def run_backtest(min_ema_gap=0):
         signal = None
         if close_p > open_p and body_ratio >= 0.60 and close_p > swing_high and close_p > ema20 and ema20 > ema50 and 50 <= rsi <= 75:
             signal = "CE"
-        elif close_p < open_p and body_ratio >= 0.60 and close_p < swing_low and close_p < ema20 and ema20 < ema50 and 25 <= rsi <= 50:
+        elif close_p < open_p and body_ratio >= 0.60 and close_p < swing_low and close_p < ema20 and ema20 < ema50 and 25 <= rsi <= 45:
             signal = "PE"
 
         if signal:
