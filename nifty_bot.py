@@ -91,7 +91,7 @@ def check_market_setup():
             body_ratio >= 0.60 and
             close_p > swing_high and
             close_p > ema20 and ema20 > ema50 and
-            55 <= rsi <= 70
+            50 <= rsi <= 75
         ):
             msg = (
                 f"🟢 *NIFTY BUY CE ALERT*\n"
@@ -112,7 +112,7 @@ def check_market_setup():
             body_ratio >= 0.60 and
             close_p < swing_low and
             close_p < ema20 and ema20 < ema50 and
-            30 <= rsi <= 45
+            25 <= rsi <= 50
         ):
             msg = (
                 f"🔴 *NIFTY BUY PE ALERT*\n"
