@@ -7,7 +7,6 @@ OPTION_SL = 15
 OPTION_TARGET = 30
 BROKERAGE_PER_TRADE = 50
 HOLD_CANDLES = 6
-MIN_CANDLE_PTS = 15  # Kam se kam 15 point ki breakout candle zaroori
 
 def calculate_rsi(series, period=14):
     delta = series.diff()
@@ -54,7 +53,7 @@ def run_backtest(min_ema_gap=0):
             continue
 
         candle_range = high_p - low_p
-        if candle_range < MIN_CANDLE_PTS:
+        if candle_range == 0:
             i += 1
             continue
 
@@ -114,9 +113,9 @@ last_10 = []
 for gap in [0, 10, 15, 20]:
     t, wr, pnl, trade_list = run_backtest(gap)
     print(f"{gap:<10} | {t:<8} | {wr:>7.2f}%  | {pnl:>14,.2f}")
-    if gap == 0:
+    if gap == 15:
         last_10 = trade_list[-10:]
 
-print("\nLast 10 Trades (EMA Gap 0):")
+print("\nLast 10 Trades (EMA Gap 15):")
 for tr in last_10:
     print(f"{tr[0]} | {tr[1]} | Spot: {tr[2]} | PnL: {tr[3]}")
