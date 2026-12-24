@@ -62,9 +62,9 @@ def run_backtest(min_ema_gap=0):
         swing_low = float(prev_3['Low'].min())
 
         signal = None
-        if close_p > open_p and body_ratio >= 0.50 and close_p > swing_high and close_p > ema20 and ema20 > ema50 and 50 <= rsi <= 75:
+        if close_p > open_p and body_ratio >= 0.60 and close_p > swing_high and close_p > ema20 and ema20 > ema50 and 50 <= rsi <= 75:
             signal = "CE"
-        elif close_p < open_p and body_ratio >= 0.50 and close_p < swing_low and close_p < ema20 and ema20 < ema50 and 25 <= rsi <= 45:
+        elif close_p < open_p and body_ratio >= 0.60 and close_p < swing_low and close_p < ema20 and ema20 < ema50 and 25 <= rsi <= 45:
             signal = "PE"
 
         if signal:
