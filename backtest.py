@@ -6,7 +6,7 @@ LOT_SIZE = 65
 OPTION_SL = 15
 OPTION_TARGET = 30
 BROKERAGE_PER_TRADE = 50
-HOLD_CANDLES = 6  # 6 candles = 30 minutes time exit
+HOLD_CANDLES = 6
 
 def calculate_rsi(series, period=14):
     delta = series.diff()
@@ -40,7 +40,6 @@ def run_backtest(min_ema_gap=0):
         row = df.iloc[i]
         ts = df.index[i]
 
-        # Trading Window: 9:30 AM to 2:45 PM IST
         if not ((ts.hour == 9 and ts.minute >= 30) or (10 <= ts.hour <= 13) or (ts.hour == 14 and ts.minute <= 45)):
             i += 1
             continue
@@ -49,7 +48,6 @@ def run_backtest(min_ema_gap=0):
         open_p, high_p, low_p, close_p = float(row['Open']), float(row['High']), float(row['Low']), float(row['Close'])
         ema20, ema50, rsi = float(row['EMA20']), float(row['EMA50']), float(row['RSI'])
 
-        # EMA Gap Check
         if abs(ema20 - ema50) < min_ema_gap:
             i += 1
             continue
@@ -98,19 +96,26 @@ def run_backtest(min_ema_gap=0):
                 outcome_pts = spot_diff * 0.5
 
             net_pnl = (outcome_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
-            trades.append(net_pnl)
+            trades.append((ts, signal, round(close_p, 2), round(net_pnl, 2)))
             i += exit_step
         else:
             i += 1
 
     total_trades = len(trades)
-    wins = len([t for t in trades if t > 0])
+    wins = len([t for t in trades if t[3] > 0])
     win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
-    total_pnl = sum(trades)
-    return total_trades, win_rate, total_pnl
+    total_pnl = sum([t[3] for t in trades])
+    return total_trades, win_rate, total_pnl, trades
 
 print(f"\n{'EMA Gap':<10} | {'Trades':<8} | {'Win Rate':<10} | {'Net Profit (Rs)':<15}")
 print("-" * 52)
+last_10 = []
 for gap in [0, 10, 15, 20]:
-    t, wr, pnl = run_backtest(gap)
-    print(f"{gap:<10} | {t:<8} | {wr:>7.2f}% | {pnl:>14,.2f}")
+    t, wr, pnl, trade_list = run_backtest(gap)
+    print(f"{gap:<10} | {t:<8} | {wr:>7.2f}%  | {pnl:>14,.2f}")
+    if gap == 0:
+        last_10 = trade_list[-10:]
+
+print("\nLast 10 Trades (EMA Gap 0):")
+for tr in last_10:
+    print(f"{tr[0]} | {tr[1]} | Spot: {tr[2]} | PnL: {tr[3]}")
