@@ -99,7 +99,8 @@ def run_backtest(min_ema_gap):
         # Trading hours filter: 9:30 AM to 2:45 PM
         
                     # Trading hours filter: 9:30-10:55 AM and 2:00-2:45 PM
-        if not ((ts.hour == 9 and ts.minute >= 30) or (ts.hour == 10) or (ts.hour == 14 and ts.minute <= 45)):
+        if not ((ts.hour == 10 and ts.minute >= 15) or (11 <= ts.hour <= 13) or (ts.hour == 14 and ts.minute <= 45)) or (ts.hour == 13 and ts.minute == 55):
+
             i += 1
             continue
         if pd.isna(row['TREND_15M_COMPLETED']):
