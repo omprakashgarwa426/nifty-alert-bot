@@ -4,8 +4,8 @@ import numpy as np
 
 # Strategy & Risk Constants
 LOT_SIZE = 65
-OPTION_SL = 12
-OPTION_TARGET = 24
+OPTION_SL = 10
+OPTION_TARGET = 30
 HOLD_CANDLES = 6          # 30 mins (6 candles of 5-min)
 BROKERAGE_PER_TRADE = 50  # Rs 50 per trade
 MIN_BODY_RATIO = 0.60
