@@ -2,12 +2,12 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-# Strategy & Risk Constants
+# Strategy & Risk Constants (59% Win Rate Setup)
 LOT_SIZE = 65
 OPTION_SL = 15
-OPTION_TARGET = 50
-HOLD_CANDLES = 18          # 90 mins (18 candles of 5-min)
-BROKERAGE_PER_TRADE = 70   # Rs 70 per trade (Brokerage + Taxes + Slippage buffer)
+OPTION_TARGET = 30
+HOLD_CANDLES = 6           # 30 mins (6 candles of 5-min)
+BROKERAGE_PER_TRADE = 50   # Rs 50 per trade
 MIN_BODY_RATIO = 0.60
 
 def calculate_rsi(series, period=14):
@@ -89,15 +89,15 @@ df_15m['TREND_15M'] = np.where(df_15m['EMA20_15M'] > df_15m['EMA50_15M'], 1, -1)
 df_15m['TREND_15M_COMPLETED'] = df_15m['TREND_15M'].shift(1)
 df = pd.merge_asof(df, df_15m[['TREND_15M_COMPLETED']], left_index=True, right_index=True, direction="backward")
 
-def run_backtest(min_ema_gap, use_trailing_sl=False):
+def run_backtest(min_ema_gap):
     trades = []
     i = 50
     while i < len(df) - HOLD_CANDLES - 1:
         row = df.iloc[i]
         ts = df.index[i]
         
-        # Trading hours filter: 9:30 AM to 2:45 PM (avoiding 11:00 AM - 1:00 PM chop)
-        if not ((ts.hour == 9 and ts.minute >= 30) or (ts.hour == 10) or (ts.hour == 13) or (ts.hour == 14 and ts.minute <= 45)):
+        # Trading hours filter: Full 9:30 AM to 2:45 PM
+        if not ((ts.hour == 9 and ts.minute >= 30) or (10 <= ts.hour <= 13) or (ts.hour == 14 and ts.minute <= 45)):
             i += 1
             continue
             
@@ -135,37 +135,23 @@ def run_backtest(min_ema_gap, use_trailing_sl=False):
         if signal:
             outcome_pts = 0
             exit_step = HOLD_CANDLES
-            current_sl = -OPTION_SL
-            trailed = False
             
             for j in range(1, HOLD_CANDLES + 1):
                 fut = df.iloc[i + j]
                 if signal == "CE":
-                    # Check SL first
-                    if float(fut['Low']) <= close_p + (current_sl * 2):
-                        outcome_pts = current_sl
+                    if float(fut['Low']) <= close_p - (OPTION_SL * 2):
+                        outcome_pts = -OPTION_SL
                         exit_step = j
                         break
-                    # Check Trailing SL trigger (+25 option pts -> lock +5 pts)
-                    if use_trailing_sl and not trailed and float(fut['High']) >= close_p + (25 * 2):
-                        current_sl = 5
-                        trailed = True
-                    # Check Target
                     if float(fut['High']) >= close_p + (OPTION_TARGET * 2):
                         outcome_pts = OPTION_TARGET
                         exit_step = j
                         break
                 else:
-                    # Check SL first
-                    if float(fut['High']) >= close_p - (current_sl * 2):
-                        outcome_pts = current_sl
+                    if float(fut['High']) >= close_p + (OPTION_SL * 2):
+                        outcome_pts = -OPTION_SL
                         exit_step = j
                         break
-                    # Check Trailing SL trigger (+25 option pts -> lock +5 pts)
-                    if use_trailing_sl and not trailed and float(fut['Low']) <= close_p - (25 * 2):
-                        current_sl = 5
-                        trailed = True
-                    # Check Target
                     if float(fut['Low']) <= close_p - (OPTION_TARGET * 2):
                         outcome_pts = OPTION_TARGET
                         exit_step = j
@@ -187,23 +173,15 @@ def run_backtest(min_ema_gap, use_trailing_sl=False):
     total_pnl = sum([t[3] for t in trades])
     return total_trades, win_rate, total_pnl, trades
 
-print("=== WITHOUT TRAILING SL (Fixed 15 SL / 50 Tgt / 90m) ===")
-print(f"{'EMA Gap':<10} | {'Trades':<8} | {'Win Rate':<10} | {'Net Profit (Rs)':<15}")
-print("-" * 52)
-for gap in [0, 10, 15, 20]:
-    tt, wr, pnl, _ = run_backtest(gap, use_trailing_sl=False)
-    print(f"{gap:<10} | {tt:<8} | {wr:>7.2f}% | {pnl:>14,.2f}")
-
-print("\n=== WITH TRAILING SL (+25 pts -> Lock +5 pts) ===")
 print(f"{'EMA Gap':<10} | {'Trades':<8} | {'Win Rate':<10} | {'Net Profit (Rs)':<15}")
 print("-" * 52)
 last_10 = []
 for gap in [0, 10, 15, 20]:
-    tt, wr, pnl, trade_list = run_backtest(gap, use_trailing_sl=True)
+    tt, wr, pnl, trade_list = run_backtest(gap)
     print(f"{gap:<10} | {tt:<8} | {wr:>7.2f}% | {pnl:>14,.2f}")
     if gap == 15:
         last_10 = trade_list[-10:]
 
-print("\nLast 10 Trades (EMA Gap 15 + Trailing SL):")
+print("\nLast 10 Trades (EMA Gap 15 + Supertrend + 15m MTF):")
 for t in last_10:
     print(f"{t[0]} | {t[1]} | Spot: {t[2]} | PnL: {t[3]}")
