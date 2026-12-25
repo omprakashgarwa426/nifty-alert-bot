@@ -2,7 +2,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-# Strategy & Risk Constants (59% Win Rate Setup)
+# Strategy & Risk Constants
 LOT_SIZE = 65
 OPTION_SL = 15
 OPTION_TARGET = 30
@@ -96,11 +96,10 @@ def run_backtest(min_ema_gap):
         row = df.iloc[i]
         ts = df.index[i]
         
-        # Trading hours filter: Full 9:30 AM to 2:45 PM
-        if not ((ts.hour == 9 and ts.minute >= 30) or (10 <= ts.hour <= 13) or (ts.hour == 14 and ts.minute <= 45)):
+        # Trading hours filter: 9:30 AM to 2:45 PM
+        if not ((ts.hour == 10 and ts.minute >= 15) or (11 <= ts.hour <= 13) or (ts.hour == 14 and ts.minute <= 45)):
             i += 1
             continue
-            
         if pd.isna(row['TREND_15M_COMPLETED']):
             i += 1
             continue
@@ -129,13 +128,12 @@ def run_backtest(min_ema_gap):
             st_dir == 1 and trend_15m == 1 and body_ratio >= MIN_BODY_RATIO and 50 <= rsi <= 75):
             signal = "CE"
         elif (close_p < open_p and close_p < swing_low and ema20 < ema50 and
-              st_dir == -1 and trend_15m == -1 and body_ratio >= MIN_BODY_RATIO and 25 <= rsi <= 50):
+              st_dir == -1 and trend_15m == -1 and body_ratio >= MIN_BODY_RATIO and 25 <= rsi <= 45):
             signal = "PE"
             
         if signal:
             outcome_pts = 0
             exit_step = HOLD_CANDLES
-            
             for j in range(1, HOLD_CANDLES + 1):
                 fut = df.iloc[i + j]
                 if signal == "CE":
@@ -143,7 +141,7 @@ def run_backtest(min_ema_gap):
                         outcome_pts = -OPTION_SL
                         exit_step = j
                         break
-                    if float(fut['High']) >= close_p + (OPTION_TARGET * 2):
+                    elif float(fut['High']) >= close_p + (OPTION_TARGET * 2):
                         outcome_pts = OPTION_TARGET
                         exit_step = j
                         break
@@ -152,7 +150,7 @@ def run_backtest(min_ema_gap):
                         outcome_pts = -OPTION_SL
                         exit_step = j
                         break
-                    if float(fut['Low']) <= close_p - (OPTION_TARGET * 2):
+                    elif float(fut['Low']) <= close_p - (OPTION_TARGET * 2):
                         outcome_pts = OPTION_TARGET
                         exit_step = j
                         break
