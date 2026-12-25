@@ -6,7 +6,7 @@ import numpy as np
 LOT_SIZE = 65
 OPTION_SL = 15
 OPTION_TARGET = 50
-HOLD_CANDLES = 12          # 60 mins (12 candles of 5-min)
+HOLD_CANDLES = 18          # 90 mins (18 candles of 5-min)
 BROKERAGE_PER_TRADE = 70  # Rs 70 per trade
 MIN_BODY_RATIO = 0.60
 
