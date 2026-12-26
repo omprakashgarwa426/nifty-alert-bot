@@ -12,9 +12,8 @@ TICKER = "^NSEBANK"
 LOT_SIZE = 30          # Current Bank Nifty Lot Size
 SL_POINTS = 35         # Option Premium SL
 TARGET_POINTS = 70     # Option Premium Target (1:2 RR)
-EMA_GAP_MIN = 60       # Minimum Spot Index EMA Gap
-EMA_GAP_MAX = 180      # Maximum Spot Index EMA Gap (Avoid over-extended moves)
-BODY_RATIO_MIN = 0.60  # Strong Candle Filter
+EMA_GAP_MIN = 60       # Minimum Spot Index EMA Gap (No upper cap)
+BODY_RATIO_MIN = 0.60  # Strong Candle Filter (60% Body)
 TIME_EXIT_CANDLES = 6  # 30 mins (6 x 5m candles)
 BROKERAGE_PER_TRADE = 60.0  # Brokerage + Taxes approx
 DELTA_APPROX = 0.50    # ATM Option Delta approximation
@@ -133,24 +132,26 @@ def run_backtest():
         body_ratio = abs(row['Close'] - row['Open']) / candle_range
         ema_gap = abs(row['EMA20'] - row['EMA50'])
 
-        # EMA Gap must be between 60 and 180
-        if not (EMA_GAP_MIN <= ema_gap <= EMA_GAP_MAX):
-            continue
+        # 3-Candle High/Low Breakout levels
+        prev_3_high = df['High'].iloc[i-3:i].max()
+        prev_3_low = df['Low'].iloc[i-3:i].min()
 
-        if (row['EMA20'] > row['EMA50'] and
+        # CE Condition (with 3-Candle High Breakout & 60% Body)
+        if (row['EMA20'] > row['EMA50'] and ema_gap >= EMA_GAP_MIN and
             row['Supertrend_Up'] and row['Trend_15m_Up'] and
             50 <= row['RSI'] <= 75 and body_ratio >= BODY_RATIO_MIN and
-            row['Close'] > row['Open']):
+            row['Close'] > row['Open'] and row['Close'] > prev_3_high):
             in_trade = True
             trade_type = "CE"
             entry_spot = row['Close']
             entry_idx = i
             entry_time_str = curr_dt.strftime("%d-%b %H:%M")
 
-        elif (row['EMA20'] < row['EMA50'] and
+        # PE Condition (with 3-Candle Low Breakout & 60% Body)
+        elif (row['EMA20'] < row['EMA50'] and ema_gap >= EMA_GAP_MIN and
               not row['Supertrend_Up'] and not row['Trend_15m_Up'] and
               25 <= row['RSI'] <= 45 and body_ratio >= BODY_RATIO_MIN and
-              row['Close'] < row['Open']):
+              row['Close'] < row['Open'] and row['Close'] < prev_3_low):
             in_trade = True
             trade_type = "PE"
             entry_spot = row['Close']
@@ -164,7 +165,7 @@ def run_backtest():
 
     summary = (
         f"📊 *BANK NIFTY 60-Day Backtest Report*\n"
-        f"⚙️ *Settings:* SL {SL_POINTS} | TGT {TARGET_POINTS} | Gap {EMA_GAP_MIN}-{EMA_GAP_MAX} | Lot {LOT_SIZE}\n"
+        f"⚙️ *Settings:* SL {SL_POINTS} | TGT {TARGET_POINTS} | Gap {EMA_GAP_MIN} | 3-Candle BO\n"
         f"────────────────────\n"
         f"• *Total Trades:* {total_trades}\n"
         f"• *Win Rate:* {win_rate:.2f}%\n"
