@@ -12,7 +12,8 @@ TICKER = "^NSEBANK"
 LOT_SIZE = 30          # Current Bank Nifty Lot Size
 SL_POINTS = 35         # Option Premium SL
 TARGET_POINTS = 70     # Option Premium Target (1:2 RR)
-EMA_GAP_MIN = 60       # Spot Index EMA Gap
+EMA_GAP_MIN = 60       # Minimum Spot Index EMA Gap
+EMA_GAP_MAX = 180      # Maximum Spot Index EMA Gap (Avoid over-extended moves)
 BODY_RATIO_MIN = 0.60  # Strong Candle Filter
 TIME_EXIT_CANDLES = 6  # 30 mins (6 x 5m candles)
 BROKERAGE_PER_TRADE = 60.0  # Brokerage + Taxes approx
@@ -22,7 +23,7 @@ def send_telegram(msg):
     if not BOT_TOKEN or not CHAT_ID:
         print("Telegram credentials missing!")
         return
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
     requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"})
 
 def calculate_supertrend(df, period=10, multiplier=3):
@@ -132,7 +133,11 @@ def run_backtest():
         body_ratio = abs(row['Close'] - row['Open']) / candle_range
         ema_gap = abs(row['EMA20'] - row['EMA50'])
 
-        if (row['EMA20'] > row['EMA50'] and ema_gap >= EMA_GAP_MIN and
+        # EMA Gap must be between 60 and 180
+        if not (EMA_GAP_MIN <= ema_gap <= EMA_GAP_MAX):
+            continue
+
+        if (row['EMA20'] > row['EMA50'] and
             row['Supertrend_Up'] and row['Trend_15m_Up'] and
             50 <= row['RSI'] <= 75 and body_ratio >= BODY_RATIO_MIN and
             row['Close'] > row['Open']):
@@ -142,7 +147,7 @@ def run_backtest():
             entry_idx = i
             entry_time_str = curr_dt.strftime("%d-%b %H:%M")
 
-        elif (row['EMA20'] < row['EMA50'] and ema_gap >= EMA_GAP_MIN and
+        elif (row['EMA20'] < row['EMA50'] and
               not row['Supertrend_Up'] and not row['Trend_15m_Up'] and
               25 <= row['RSI'] <= 45 and body_ratio >= BODY_RATIO_MIN and
               row['Close'] < row['Open']):
@@ -159,22 +164,20 @@ def run_backtest():
 
     summary = (
         f"📊 *BANK NIFTY 60-Day Backtest Report*\n"
-        f"⚙️ *Settings:* SL {SL_POINTS} | TGT {TARGET_POINTS} | Gap {EMA_GAP_MIN} | Lot {LOT_SIZE}\n"
+        f"⚙️ *Settings:* SL {SL_POINTS} | TGT {TARGET_POINTS} | Gap {EMA_GAP_MIN}-{EMA_GAP_MAX} | Lot {LOT_SIZE}\n"
         f"────────────────────\n"
         f"• *Total Trades:* {total_trades}\n"
         f"• *Win Rate:* {win_rate:.2f}%\n"
         f"• *Net Profit (after brok.):* ₹{net_profit:,.2f}\n"
     )
     
-    # Print ALL trades in GitHub Actions Logs
     print(summary)
     print("📋 ALL TRADES LOG (Date Entry -> Exit | Type | Spot | Reason | Net P&L):")
     for log in trade_logs:
         print(log)
 
-    # Send Summary + Last 20 Trades on Telegram
     recent_trades_text = "\n".join(trade_logs[-20:])
-    telegram_msg = f"{summary}\n📋 *Last 20 Trades (Chart Check ke liye):*\n`{recent_trades_text}`"
+    telegram_msg = f"{summary}\n📋 *Last 20 Trades:*\n`{recent_trades_text}`"
     send_telegram(telegram_msg)
 
 if __name__ == "__main__":
