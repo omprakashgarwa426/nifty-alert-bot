@@ -22,7 +22,7 @@ def send_telegram(msg):
     if not BOT_TOKEN or not CHAT_ID:
         print("Telegram credentials missing!")
         return
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
     requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"})
 
 def calculate_supertrend(df, period=10, multiplier=3):
@@ -78,14 +78,17 @@ def run_backtest():
     df['Trend_15m_Up'] = df_15m['Trend_15m_Up'].reindex(df.index, method='ffill')
 
     trades = []
+    trade_logs = []
     in_trade = False
     trade_type = None
     entry_spot = 0
     entry_idx = 0
+    entry_time_str = ""
 
     for i in range(50, len(df)):
         row = df.iloc[i]
-        curr_time = df.index[i].time()
+        curr_dt = df.index[i]
+        curr_time = curr_dt.time()
 
         if in_trade:
             candles_held = i - entry_idx
@@ -99,16 +102,24 @@ def run_backtest():
                 low_pnl_pts = (entry_spot - row['High']) * DELTA_APPROX
 
             exit_pts = None
+            exit_reason = ""
             if low_pnl_pts <= -SL_POINTS:
                 exit_pts = -SL_POINTS
+                exit_reason = "SL"
             elif high_pnl_pts >= TARGET_POINTS:
                 exit_pts = TARGET_POINTS
+                exit_reason = "TGT"
             elif candles_held >= TIME_EXIT_CANDLES or curr_time >= pd.to_datetime("15:15").time():
                 exit_pts = opt_pnl_pts
+                exit_reason = "TIME"
 
             if exit_pts is not None:
                 net_rupees = (exit_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
                 trades.append(net_rupees)
+                exit_time_str = curr_dt.strftime("%H:%M")
+                status_icon = "✅" if net_rupees > 0 else "❌"
+                log_line = f"{status_icon} {entry_time_str} -> {exit_time_str} | {trade_type} | Spot: {entry_spot:.0f} | {exit_reason} | ₹{net_rupees:+.0f}"
+                trade_logs.append(log_line)
                 in_trade = False
             continue
 
@@ -129,6 +140,7 @@ def run_backtest():
             trade_type = "CE"
             entry_spot = row['Close']
             entry_idx = i
+            entry_time_str = curr_dt.strftime("%d-%b %H:%M")
 
         elif (row['EMA20'] < row['EMA50'] and ema_gap >= EMA_GAP_MIN and
               not row['Supertrend_Up'] and not row['Trend_15m_Up'] and
@@ -138,13 +150,14 @@ def run_backtest():
             trade_type = "PE"
             entry_spot = row['Close']
             entry_idx = i
+            entry_time_str = curr_dt.strftime("%d-%b %H:%M")
 
     total_trades = len(trades)
     wins = len([t for t in trades if t > 0])
     win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
     net_profit = sum(trades)
 
-    report = (
+    summary = (
         f"📊 *BANK NIFTY 60-Day Backtest Report*\n"
         f"⚙️ *Settings:* SL {SL_POINTS} | TGT {TARGET_POINTS} | Gap {EMA_GAP_MIN} | Lot {LOT_SIZE}\n"
         f"────────────────────\n"
@@ -152,8 +165,17 @@ def run_backtest():
         f"• *Win Rate:* {win_rate:.2f}%\n"
         f"• *Net Profit (after brok.):* ₹{net_profit:,.2f}\n"
     )
-    print(report)
-    send_telegram(report)
+    
+    # Print ALL trades in GitHub Actions Logs
+    print(summary)
+    print("📋 ALL TRADES LOG (Date Entry -> Exit | Type | Spot | Reason | Net P&L):")
+    for log in trade_logs:
+        print(log)
+
+    # Send Summary + Last 20 Trades on Telegram
+    recent_trades_text = "\n".join(trade_logs[-20:])
+    telegram_msg = f"{summary}\n📋 *Last 20 Trades (Chart Check ke liye):*\n`{recent_trades_text}`"
+    send_telegram(telegram_msg)
 
 if __name__ == "__main__":
     run_backtest()
