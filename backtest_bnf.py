@@ -22,7 +22,7 @@ def send_telegram(msg):
     if not BOT_TOKEN or not CHAT_ID:
         print("Telegram credentials missing!")
         return
-    url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"})
 
 def calculate_supertrend(df, period=10, multiplier=3):
