@@ -5,12 +5,13 @@ import pandas as pd
 import numpy as np
 from datetime import time
 
-# --- CONFIGURATION (BANK NIFTY FINAL BASELINE) ---
+# --- CONFIGURATION (BANK NIFTY EXACT ORIGINAL) ---
 SYMBOL = "^NSEBANK"
 LOT_SIZE = 30
 SL_POINTS = 35
 TARGET_POINTS = 70
 MAX_HOLD_CANDLES = 6  # 30 minutes (6 candles of 5m)
+MAX_TRADES_PER_DAY = 3
 BROKERAGE_PER_TRADE = 50
 
 EMA_FAST = 20
@@ -74,10 +75,11 @@ def run_backtest():
     df_5m.index = df_5m.index.tz_convert("Asia/Kolkata")
     df_15m.index = df_15m.index.tz_convert("Asia/Kolkata")
 
-    # 15m Trend
+    # 15m Trend (Completed 15m candle)
     df_15m['EMA20_15m'] = df_15m['Close'].ewm(span=20, adjust=False).mean()
     df_15m['EMA50_15m'] = df_15m['Close'].ewm(span=50, adjust=False).mean()
     df_15m['Trend_15m'] = np.where(df_15m['EMA20_15m'] > df_15m['EMA50_15m'], 1, -1)
+    df_15m['Trend_15m_Prev'] = df_15m['Trend_15m'].shift(1)
 
     # 5m Indicators
     df_5m['EMA20'] = df_5m['Close'].ewm(span=EMA_FAST, adjust=False).mean()
@@ -94,7 +96,7 @@ def run_backtest():
     # Merge 15m Trend onto 5m
     df_5m = pd.merge_asof(
         df_5m.sort_index(),
-        df_15m[['Trend_15m']].sort_index(),
+        df_15m[['Trend_15m_Prev']].sort_index(),
         left_index=True,
         right_index=True,
         direction='backward'
@@ -106,8 +108,8 @@ def run_backtest():
     entry_price = 0
     entry_idx = 0
     entry_time = None
+    daily_trades = {}
 
-    # Delta approximation for ATM Option (0.50 delta)
     DELTA = 0.50
     INDEX_SL = SL_POINTS / DELTA
     INDEX_TARGET = TARGET_POINTS / DELTA
@@ -115,6 +117,10 @@ def run_backtest():
     for i in range(55, len(df_5m)):
         row = df_5m.iloc[i]
         curr_time = row.name.time()
+        curr_date = row.name.date()
+
+        if curr_date not in daily_trades:
+            daily_trades[curr_date] = 0
 
         if in_trade:
             candles_held = i - entry_idx
@@ -148,28 +154,26 @@ def run_backtest():
                 in_trade = False
                 continue
 
-        if not in_trade and START_TIME <= curr_time <= END_TIME:
+        if not in_trade and START_TIME <= curr_time <= END_TIME and daily_trades[curr_date] < MAX_TRADES_PER_DAY:
             is_green = row['Close'] > row['Open']
             is_red = row['Close'] < row['Open']
 
-            # CE Condition
             ce_cond = (
                 is_green and
                 row['Body_Ratio'] >= BODY_RATIO_MIN and
                 row['EMA20'] > row['EMA50'] and
                 row['EMA_Gap'] >= MIN_EMA_GAP and
-                row['Trend_15m'] == 1 and
+                row['Trend_15m_Prev'] == 1 and
                 row['Supertrend_Bull'] and
                 (RSI_CE_MIN <= row['RSI'] <= RSI_CE_MAX)
             )
 
-            # PE Condition
             pe_cond = (
                 is_red and
                 row['Body_Ratio'] >= BODY_RATIO_MIN and
                 row['EMA20'] < row['EMA50'] and
                 row['EMA_Gap'] >= MIN_EMA_GAP and
-                row['Trend_15m'] == -1 and
+                row['Trend_15m_Prev'] == -1 and
                 (not row['Supertrend_Bull']) and
                 (RSI_PE_MIN <= row['RSI'] <= RSI_PE_MAX)
             )
@@ -180,12 +184,14 @@ def run_backtest():
                 entry_price = row['Close']
                 entry_idx = i
                 entry_time = row.name
+                daily_trades[curr_date] += 1
             elif pe_cond:
                 in_trade = True
                 trade_type = "PE"
                 entry_price = row['Close']
                 entry_idx = i
                 entry_time = row.name
+                daily_trades[curr_date] += 1
 
     res_df = pd.DataFrame(trades)
     if res_df.empty:
@@ -198,7 +204,7 @@ def run_backtest():
     net_profit = res_df['PnL_Rs'].sum()
 
     report = (
-        f"📊 *Bank Nifty Backtest (Final Baseline)*\n"
+        f"📊 *Bank Nifty Backtest (Original Baseline)*\n"
         f"• Period: Last 60 Days (5m)\n"
         f"• Total Trades: *{total_trades}*\n"
         f"• Win Rate: *{win_rate:.2f}%*\n"
