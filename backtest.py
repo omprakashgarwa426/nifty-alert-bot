@@ -5,25 +5,26 @@ import requests
 import yfinance as yf
 
 # ==========================================
-# 1. SUPER-RUNNER HIGH-PROFIT CONFIGURATION
+# 1. HYBRID PROFIT-MAXIMIZER CONFIGURATION
 # ==========================================
 SYMBOL = "^NSEI"
 LOT_SIZE = 65
-INITIAL_SL = 15.0  # Max Risk: 15 pts (Rs 975)
-TRAIL_TRIGGER = 25.0  # +25 pts profit par SL Cost par aayega
-TRAIL_DISTANCE = 20.0  # High se 20 pts neeche SL trail hoga (more breathing room)
-MAX_TARGET = 120.0  # Max Target: 120 pts (Rs 7,800 -> 1:8 RR)
+INITIAL_SL = 15.0  # Max Loss: 15 pts (Rs 975)
+LOCK_PROFIT_AT = 30.0  # +30 pts aate hi +25 pts profit lock ho jayega
+TRAIL_GAP = 10.0  # +30 ke baad har move par 10 pt tight trail
+MAX_TARGET = 75.0  # Max Target: 75 pts (Rs 4,875 -> 1:5 RR)
+MAX_HOLD_CANDLES = 12  # 60 mins max hold if neither SL nor 30pt hit
 BROKERAGE_PER_TRADE = 70.0
 DELTA = 0.50
 
-# High-Probability Filters (Cut Losses, Keep Runners)
-ADX_THRESHOLD = 23
-EMA_GAP_MIN = 12.0
-BODY_RATIO_MIN = 0.62
-CE_RSI_RANGE = (54, 74)
-PE_RSI_RANGE = (26, 46)
+# High-Frequency Winning Filters
+ADX_THRESHOLD = 18
+EMA_GAP_MIN = 15.0
+BODY_RATIO_MIN = 0.60
+CE_RSI_RANGE = (50, 75)
+PE_RSI_RANGE = (25, 45)
 TRADING_START = "09:45"
-TRADING_END = "14:30"
+TRADING_END = "14:45"
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
@@ -107,7 +108,7 @@ def compute_indicators(df_5m, df_15m):
 
 
 # ==========================================
-# 3. BACKTEST ENGINE (SUPER-RUNNER)
+# 3. BACKTEST ENGINE (HYBRID PROFIT-MAXIMIZER)
 # ==========================================
 def run_backtest():
   print("Fetching 60 days Nifty 5m & 15m data...")
@@ -131,7 +132,7 @@ def run_backtest():
   trades = []
   in_trade_until = -1
 
-  for i in range(4, len(df) - 2):
+  for i in range(4, len(df) - MAX_HOLD_CANDLES - 2):
     if i <= in_trade_until:
       continue
 
@@ -182,13 +183,12 @@ def run_backtest():
     if not signal_side:
       continue
 
-    # Direct Entry at Close of Breakout Candle
     entry_spot = row["Close"]
     current_sl_pts = -INITIAL_SL
     max_favorable_pts = 0.0
     pnl_pts = 0.0
-    outcome = "EOD_EXIT"
-    exit_idx = i + 1
+    outcome = "TIME_EXIT"
+    exit_idx = i + MAX_HOLD_CANDLES
 
     for k in range(i + 1, len(df)):
       c = df.iloc[k]
@@ -212,24 +212,35 @@ def run_backtest():
         worst_pts = (entry_spot - c["High"]) * DELTA
         best_pts = (entry_spot - c["Low"]) * DELTA
 
-      # Check if SL (Initial or Trailed) is Hit
+      # Check SL Hit
       if worst_pts <= current_sl_pts:
         pnl_pts = current_sl_pts
-        outcome = "SL" if current_sl_pts < 0 else "TRAIL_SL"
+        outcome = "SL" if current_sl_pts < 0 else "LOCKED_PROFIT"
         break
 
-      # Update Max Favorable Excursion & Trailing SL
+      # Lock +25 pts once +30 pts reached, then trail by 10 pts
       if best_pts > max_favorable_pts:
         max_favorable_pts = best_pts
-        if max_favorable_pts >= TRAIL_TRIGGER:
-          new_sl = max(0.0, max_favorable_pts - TRAIL_DISTANCE)
+        if max_favorable_pts >= LOCK_PROFIT_AT:
+          new_sl = max(25.0, max_favorable_pts - TRAIL_GAP)
           if new_sl > current_sl_pts:
             current_sl_pts = new_sl
 
-      # Check Max Target Hit
+      # Max Target Hit
       if best_pts >= MAX_TARGET:
         pnl_pts = MAX_TARGET
         outcome = "MAX_TARGET"
+        break
+
+      # Time Exit ONLY if profit hasn't locked yet (after 60 mins)
+      if (k - i) >= MAX_HOLD_CANDLES and max_favorable_pts < LOCK_PROFIT_AT:
+        move = (
+            (c["Close"] - entry_spot)
+            if signal_side == "CE"
+            else (entry_spot - c["Close"])
+        )
+        pnl_pts = move * DELTA
+        outcome = "TIME_EXIT"
         break
 
     net_rupees = (pnl_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
@@ -252,16 +263,16 @@ def run_backtest():
 
   total_trades = len(res_df)
   wins = len(res_df[res_df["net_rs"] > 0])
-  losses = len(res_df[res_df["net_rs"] < 0])
+  losses = len(res_df[res_df["net_rs"] <= 0])
   win_rate = (wins / total_trades) * 100
   net_profit = res_df["net_rs"].sum()
   best_trade = res_df["net_rs"].max()
 
   summary = (
-      f"🔥 *NIFTY SUPER-RUNNER BACKTEST (60 DAYS)*\n"
+      f"💎 *NIFTY HYBRID PROFIT-MAXIMIZER (60 DAYS)*\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"🔹 *Setup:* ADX>{ADX_THRESHOLD} + Gap>{EMA_GAP_MIN} + 20pt Trail\n"
-      f"🔹 *Risk:* 15pt SL | *Max Tgt:* 120pt\n"
+      f"🔹 *Setup:* Gap>{EMA_GAP_MIN} + Lock +25pt at +30pt\n"
+      f"🔹 *Risk:* 15pt SL | *Max Tgt:* 75pt\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
       f"📌 *Total Trades:* {total_trades}\n"
       f"✅ *Wins:* {wins} | ❌ *Losses:* {losses}\n"
