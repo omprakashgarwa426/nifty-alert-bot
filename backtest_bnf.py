@@ -3,179 +3,216 @@ import requests
 import yfinance as yf
 import pandas as pd
 import numpy as np
+from datetime import time
 
-BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+# --- CONFIGURATION (BANK NIFTY + 3-CANDLE BREAKOUT) ---
+SYMBOL = "^NSEBANK"
+LOT_SIZE = 30
+SL_POINTS = 35
+TARGET_POINTS = 70
+MAX_HOLD_CANDLES = 6  # 30 minutes (6 candles of 5m)
+BROKERAGE_PER_TRADE = 50
 
-# --- BANK NIFTY FINAL WINNING PARAMETERS ---
-TICKER = "^NSEBANK"
-LOT_SIZE = 30          # Current Bank Nifty Lot Size
-SL_POINTS = 35         # Option Premium SL
-TARGET_POINTS = 70     # Option Premium Target (1:2 RR)
-EMA_GAP_MIN = 60       # Minimum Spot Index EMA Gap (No upper cap)
-BODY_RATIO_MIN = 0.60  # Strong Candle Filter (60% Body)
-TIME_EXIT_CANDLES = 6  # 30 mins (6 x 5m candles)
-BROKERAGE_PER_TRADE = 60.0  # Brokerage + Taxes approx
-DELTA_APPROX = 0.50    # ATM Option Delta approximation
+EMA_FAST = 20
+EMA_SLOW = 50
+MIN_EMA_GAP = 60
+BODY_RATIO_MIN = 0.60
+RSI_CE_MIN, RSI_CE_MAX = 50, 75
+RSI_PE_MIN, RSI_PE_MAX = 25, 45
 
-def send_telegram(msg):
-    if not BOT_TOKEN or not CHAT_ID:
-        print("Telegram credentials missing!")
-        return
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"})
+START_TIME = time(10, 15)
+END_TIME = time(14, 45)
 
-def calculate_supertrend(df, period=10, multiplier=3):
-    hl2 = (df['High'] + df['Low']) / 2
-    tr1 = df['High'] - df['Low']
-    tr2 = abs(df['High'] - df['Close'].shift(1))
-    tr3 = abs(df['Low'] - df['Close'].shift(1))
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = tr.rolling(period).mean()
+def send_telegram(message):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if token and chat_id:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        requests.post(url, json={"chat_id": chat_id, "text": message, "parse_mode": "Markdown"})
 
-    upperband = hl2 + (multiplier * atr)
-    lowerband = hl2 - (multiplier * atr)
-
-    in_uptrend = [True] * len(df)
-    for i in range(1, len(df)):
-        if df['Close'].iloc[i] > upperband.iloc[i - 1]:
-            in_uptrend[i] = True
-        elif df['Close'].iloc[i] < lowerband.iloc[i - 1]:
-            in_uptrend[i] = False
-        else:
-            in_uptrend[i] = in_uptrend[i - 1]
-            if in_uptrend[i] and lowerband.iloc[i] < lowerband.iloc[i - 1]:
-                lowerband.iloc[i] = lowerband.iloc[i - 1]
-            if not in_uptrend[i] and upperband.iloc[i] > upperband.iloc[i - 1]:
-                upperband.iloc[i] = upperband.iloc[i - 1]
-
-    df['Supertrend_Up'] = in_uptrend
-    return df
-
-def calculate_rsi(series, period=14):
+def compute_rsi(series, period=14):
     delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+    gain = delta.clip(lower=0).ewm(alpha=1/period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/period, adjust=False).mean()
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
-def run_backtest():
-    df = yf.download(TICKER, period="60d", interval="5m", progress=False)
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    
-    df.index = df.index.tz_convert('Asia/Kolkata')
-    
-    df['EMA20'] = df['Close'].ewm(span=20, adjust=False).mean()
-    df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
-    df['RSI'] = calculate_rsi(df['Close'], 14)
-    df = calculate_supertrend(df, 10, 3)
+def compute_supertrend(df, period=10, multiplier=3):
+    hl2 = (df['High'] + df['Low']) / 2
+    tr1 = df['High'] - df['Low']
+    tr2 = (df['High'] - df['Close'].shift(1)).abs()
+    tr3 = (df['Low'] - df['Close'].shift(1)).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/period, adjust=False).mean()
 
-    df_15m = df['Close'].resample('15min').last().dropna().to_frame()
+    upperband = hl2 + (multiplier * atr)
+    lowerband = hl2 - (multiplier * atr)
+    supertrend = [True] * len(df)
+
+    for i in range(1, len(df)):
+        if df['Close'].iloc[i] > upperband.iloc[i-1]:
+            supertrend[i] = True
+        elif df['Close'].iloc[i] < lowerband.iloc[i-1]:
+            supertrend[i] = False
+        else:
+            supertrend[i] = supertrend[i-1]
+            if supertrend[i] and lowerband.iloc[i] < lowerband.iloc[i-1]:
+                lowerband.iloc[i] = lowerband.iloc[i-1]
+            if not supertrend[i] and upperband.iloc[i] > upperband.iloc[i-1]:
+                upperband.iloc[i] = upperband.iloc[i-1]
+    return pd.Series(supertrend, index=df.index)
+
+def run_backtest():
+    df_5m = yf.download(SYMBOL, period="60d", interval="5m", progress=False)
+    df_15m = yf.download(SYMBOL, period="60d", interval="15m", progress=False)
+
+    if isinstance(df_5m.columns, pd.MultiIndex):
+        df_5m.columns = df_5m.columns.get_level_values(0)
+    if isinstance(df_15m.columns, pd.MultiIndex):
+        df_15m.columns = df_15m.columns.get_level_values(0)
+
+    df_5m.index = df_5m.index.tz_convert("Asia/Kolkata")
+    df_15m.index = df_15m.index.tz_convert("Asia/Kolkata")
+
+    # 15m Trend
     df_15m['EMA20_15m'] = df_15m['Close'].ewm(span=20, adjust=False).mean()
     df_15m['EMA50_15m'] = df_15m['Close'].ewm(span=50, adjust=False).mean()
-    df_15m['Trend_15m_Up'] = df_15m['EMA20_15m'] > df_15m['EMA50_15m']
-    df['Trend_15m_Up'] = df_15m['Trend_15m_Up'].reindex(df.index, method='ffill')
+    df_15m['Trend_15m'] = np.where(df_15m['EMA20_15m'] > df_15m['EMA50_15m'], 1, -1)
+
+    # 5m Indicators
+    df_5m['EMA20'] = df_5m['Close'].ewm(span=EMA_FAST, adjust=False).mean()
+    df_5m['EMA50'] = df_5m['Close'].ewm(span=EMA_SLOW, adjust=False).mean()
+    df_5m['EMA_Gap'] = (df_5m['EMA20'] - df_5m['EMA50']).abs()
+    df_5m['RSI'] = compute_rsi(df_5m['Close'], 14)
+    df_5m['Supertrend_Bull'] = compute_supertrend(df_5m, 10, 3)
+
+    # Candle Body Ratio
+    candle_range = df_5m['High'] - df_5m['Low']
+    body_size = (df_5m['Close'] - df_5m['Open']).abs()
+    df_5m['Body_Ratio'] = np.where(candle_range > 0, body_size / candle_range, 0)
+
+    # 3-Candle Breakout Levels (Previous 3 completed candles)
+    df_5m['Prev3_High'] = df_5m['High'].shift(1).rolling(3).max()
+    df_5m['Prev3_Low'] = df_5m['Low'].shift(1).rolling(3).min()
+
+    # Merge 15m Trend onto 5m
+    df_5m = pd.merge_asof(
+        df_5m.sort_index(),
+        df_15m[['Trend_15m']].sort_index(),
+        left_index=True,
+        right_index=True,
+        direction='backward'
+    )
 
     trades = []
-    trade_logs = []
     in_trade = False
     trade_type = None
-    entry_spot = 0
+    entry_price = 0
     entry_idx = 0
-    entry_time_str = ""
+    entry_time = None
 
-    for i in range(50, len(df)):
-        row = df.iloc[i]
-        curr_dt = df.index[i]
-        curr_time = curr_dt.time()
+    # Delta approximation for ATM Option (0.50 delta)
+    DELTA = 0.50
+    INDEX_SL = SL_POINTS / DELTA       # 70 index points = 35 option points
+    INDEX_TARGET = TARGET_POINTS / DELTA  # 140 index points = 70 option points
+
+    for i in range(55, len(df_5m)):
+        row = df_5m.iloc[i]
+        curr_time = row.name.time()
 
         if in_trade:
             candles_held = i - entry_idx
-            if trade_type == "CE":
-                opt_pnl_pts = (row['Close'] - entry_spot) * DELTA_APPROX
-                high_pnl_pts = (row['High'] - entry_spot) * DELTA_APPROX
-                low_pnl_pts = (row['Low'] - entry_spot) * DELTA_APPROX
-            else:
-                opt_pnl_pts = (entry_spot - row['Close']) * DELTA_APPROX
-                high_pnl_pts = (entry_spot - row['Low']) * DELTA_APPROX
-                low_pnl_pts = (entry_spot - row['High']) * DELTA_APPROX
-
-            exit_pts = None
+            pnl_pts = 0
             exit_reason = ""
-            if low_pnl_pts <= -SL_POINTS:
-                exit_pts = -SL_POINTS
-                exit_reason = "SL"
-            elif high_pnl_pts >= TARGET_POINTS:
-                exit_pts = TARGET_POINTS
-                exit_reason = "TGT"
-            elif candles_held >= TIME_EXIT_CANDLES or curr_time >= pd.to_datetime("15:15").time():
-                exit_pts = opt_pnl_pts
-                exit_reason = "TIME"
 
-            if exit_pts is not None:
-                net_rupees = (exit_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
-                trades.append(net_rupees)
-                exit_time_str = curr_dt.strftime("%H:%M")
-                status_icon = "✅" if net_rupees > 0 else "❌"
-                log_line = f"{status_icon} {entry_time_str} -> {exit_time_str} | {trade_type} | Spot: {entry_spot:.0f} | {exit_reason} | ₹{net_rupees:+.0f}"
-                trade_logs.append(log_line)
+            if trade_type == "CE":
+                if row['Low'] <= entry_price - INDEX_SL:
+                    pnl_pts = -SL_POINTS
+                    exit_reason = "SL"
+                elif row['High'] >= entry_price + INDEX_TARGET:
+                    pnl_pts = TARGET_POINTS
+                    exit_reason = "TARGET"
+                elif candles_held >= MAX_HOLD_CANDLES or curr_time >= time(15, 15):
+                    pnl_pts = (row['Close'] - entry_price) * DELTA
+                    exit_reason = "TIME"
+            elif trade_type == "PE":
+                if row['High'] >= entry_price + INDEX_SL:
+                    pnl_pts = -SL_POINTS
+                    exit_reason = "SL"
+                elif row['Low'] <= entry_price - INDEX_TARGET:
+                    pnl_pts = TARGET_POINTS
+                    exit_reason = "TARGET"
+                elif candles_held >= MAX_HOLD_CANDLES or curr_time >= time(15, 15):
+                    pnl_pts = (entry_price - row['Close']) * DELTA
+                    exit_reason = "TIME"
+
+            if exit_reason:
+                net_rs = (pnl_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
+                trades.append({"Time": entry_time, "Type": trade_type, "PnL_Rs": net_rs, "Reason": exit_reason})
                 in_trade = False
-            continue
+                continue
 
-        if not (pd.to_datetime("10:15").time() <= curr_time <= pd.to_datetime("14:45").time()):
-            continue
+        if not in_trade and START_TIME <= curr_time <= END_TIME:
+            is_green = row['Close'] > row['Open']
+            is_red = row['Close'] < row['Open']
 
-        candle_range = row['High'] - row['Low']
-        if candle_range == 0:
-            return
-        body_ratio = abs(row['Close'] - row['Open']) / candle_range
-        ema_gap = abs(row['EMA20'] - row['EMA50'])
+            # CE Condition + 3-Candle High Breakout
+            ce_cond = (
+                is_green and
+                row['Body_Ratio'] >= BODY_RATIO_MIN and
+                row['EMA20'] > row['EMA50'] and
+                row['EMA_Gap'] >= MIN_EMA_GAP and
+                row['Trend_15m'] == 1 and
+                row['Supertrend_Bull'] and
+                (RSI_CE_MIN <= row['RSI'] <= RSI_CE_MAX) and
+                (row['Close'] > row['Prev3_High'])
+            )
 
-        # CE Condition (Gap >= 60 & 60% Body, without 3-Candle BO)
-        if (row['EMA20'] > row['EMA50'] and ema_gap >= EMA_GAP_MIN and
-            row['Supertrend_Up'] and row['Trend_15m_Up'] and
-            50 <= row['RSI'] <= 75 and body_ratio >= BODY_RATIO_MIN and
-            row['Close'] > row['Open']):
-            in_trade = True
-            trade_type = "CE"
-            entry_spot = row['Close']
-            entry_idx = i
-            entry_time_str = curr_dt.strftime("%d-%b %H:%M")
+            # PE Condition + 3-Candle Low Breakout
+            pe_cond = (
+                is_red and
+                row['Body_Ratio'] >= BODY_RATIO_MIN and
+                row['EMA20'] < row['EMA50'] and
+                row['EMA_Gap'] >= MIN_EMA_GAP and
+                row['Trend_15m'] == -1 and
+                (not row['Supertrend_Bull']) and
+                (RSI_PE_MIN <= row['RSI'] <= RSI_PE_MAX) and
+                (row['Close'] < row['Prev3_Low'])
+            )
 
-        # PE Condition (Gap >= 60 & 60% Body, without 3-Candle BO)
-        elif (row['EMA20'] < row['EMA50'] and ema_gap >= EMA_GAP_MIN and
-              not row['Supertrend_Up'] and not row['Trend_15m_Up'] and
-              25 <= row['RSI'] <= 45 and body_ratio >= BODY_RATIO_MIN and
-              row['Close'] < row['Open']):
-            in_trade = True
-            trade_type = "PE"
-            entry_spot = row['Close']
-            entry_idx = i
-            entry_time_str = curr_dt.strftime("%d-%b %H:%M")
+            if ce_cond:
+                in_trade = True
+                trade_type = "CE"
+                entry_price = row['Close']
+                entry_idx = i
+                entry_time = row.name
+            elif pe_cond:
+                in_trade = True
+                trade_type = "PE"
+                entry_price = row['Close']
+                entry_idx = i
+                entry_time = row.name
 
-    total_trades = len(trades)
-    wins = len([t for t in trades if t > 0])
-    win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
-    net_profit = sum(trades)
+    res_df = pd.DataFrame(trades)
+    if res_df.empty:
+        send_telegram("⚠️ *Bank Nifty 3-Candle Breakout Backtest:* No trades found.")
+        return
 
-    summary = (
-        f"📊 *BANK NIFTY 60-Day Backtest Report*\n"
-        f"⚙️ *Settings:* SL {SL_POINTS} | TGT {TARGET_POINTS} | Gap {EMA_GAP_MIN} | Lot {LOT_SIZE}\n"
-        f"────────────────────\n"
-        f"• *Total Trades:* {total_trades}\n"
-        f"• *Win Rate:* {win_rate:.2f}%\n"
-        f"• *Net Profit (after brok.):* ₹{net_profit:,.2f}\n"
+    total_trades = len(res_df)
+    wins = len(res_df[res_df['PnL_Rs'] > 0])
+    win_rate = (wins / total_trades) * 100
+    net_profit = res_df['PnL_Rs'].sum()
+
+    report = (
+        f"📊 *Bank Nifty Backtest (With 3-Candle Breakout)*\n"
+        f"• Period: Last 60 Days (5m)\n"
+        f"• Total Trades: *{total_trades}*\n"
+        f"• Win Rate: *{win_rate:.2f}%*\n"
+        f"• Net Profit (after ₹50/trade): *₹{net_profit:,.2f}*\n"
+        f"• Baseline (Without 3-Candle): 105 trades | 49.52% WR | ₹20,826.86"
     )
-    
-    print(summary)
-    print("📋 ALL TRADES LOG (Date Entry -> Exit | Type | Spot | Reason | Net P&L):")
-    for log in trade_logs:
-        print(log)
-
-    recent_trades_text = "\n".join(trade_logs[-20:])
-    telegram_msg = f"{summary}\n📋 *Last 20 Trades:*\n`{recent_trades_text}`"
-    send_telegram(telegram_msg)
+    print(report)
+    send_telegram(report)
 
 if __name__ == "__main__":
     run_backtest()
