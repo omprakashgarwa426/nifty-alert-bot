@@ -5,24 +5,24 @@ import requests
 import yfinance as yf
 
 # ==========================================
-# 1. CONFIGURATION & PARAMETERS (OPTION B)
+# 1. HIGH-PROFIT CONFIGURATION (TRAILING RUNNER)
 # ==========================================
 SYMBOL = "^NSEI"
 LOT_SIZE = 65
-SL_POINTS = 15.0  # Option SL (15 pts = Rs 975)
-TARGET_POINTS = 30.0  # Option Target (30 pts = Rs 1950 -> 1:2 RR)
-MAX_HOLD_CANDLES = 9  # 45 minutes (9 candles of 5m)
-BROKERAGE_PER_TRADE = 70.0  # Approx brokerage + taxes per round trade
-DELTA = 0.50  # ATM Option Delta approximation
+INITIAL_SL = 15.0  # Max Risk: 15 pts (Rs 975)
+TRAIL_TRIGGER = 20.0  # +20 pts profit par SL Cost par aa jayega
+TRAIL_DISTANCE = 15.0  # High se 15 pts neeche SL trail hoga
+MAX_TARGET = 90.0  # Max Target: 90 pts (Rs 5,850 -> 1:6 RR)
+BROKERAGE_PER_TRADE = 70.0
+DELTA = 0.50
 
-# Strategy Filters (Option B: Balanced High-Profit)
-ADX_THRESHOLD = 22
+# Filters (Balanced for High Frequency + Trending Moves)
+ADX_THRESHOLD = 20
 BODY_RATIO_MIN = 0.60
-EMA_GAP_MIN = 10.0
-CE_RSI_RANGE = (50, 72)
-PE_RSI_RANGE = (28, 48)
-TRADING_START = "10:15"
-TRADING_END = "14:15"
+CE_RSI_RANGE = (52, 75)
+PE_RSI_RANGE = (25, 48)
+TRADING_START = "09:30"
+TRADING_END = "14:30"
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
@@ -79,7 +79,7 @@ def compute_indicators(df_5m, df_15m):
         upperband.iloc[i] = upperband.iloc[i - 1]
   df_5m["ST_BULL"] = st
 
-  # --- 15m Trend Alignment ---
+  # 15m Trend Alignment
   df_15m["EMA20_15m"] = df_15m["Close"].ewm(span=20, adjust=False).mean()
   df_15m["EMA50_15m"] = df_15m["Close"].ewm(span=50, adjust=False).mean()
   df_15m["TREND_15M"] = np.where(
@@ -106,7 +106,7 @@ def compute_indicators(df_5m, df_15m):
 
 
 # ==========================================
-# 3. BACKTEST ENGINE (TRENDLINE + RETRACEMENT)
+# 3. BACKTEST ENGINE (DIRECT BREAKOUT + TRAILING SL)
 # ==========================================
 def run_backtest():
   print("Fetching 60 days Nifty 5m & 15m data...")
@@ -130,7 +130,7 @@ def run_backtest():
   trades = []
   in_trade_until = -1
 
-  for i in range(5, len(df) - MAX_HOLD_CANDLES - 3):
+  for i in range(4, len(df) - 2):
     if i <= in_trade_until:
       continue
 
@@ -148,20 +148,15 @@ def run_backtest():
     if row["ADX"] < ADX_THRESHOLD or body_ratio < BODY_RATIO_MIN:
       continue
 
-    ema_gap = abs(row["EMA20"] - row["EMA50"])
-    if ema_gap < EMA_GAP_MIN:
-      continue
+    # 3-Candle Swing Breakout
+    swing_high = df["High"].iloc[i - 3 : i].max()
+    swing_low = df["Low"].iloc[i - 3 : i].min()
 
     signal_side = None
 
-    # --- CE SETUP: Descending Trendline (Lower Highs) Breakout ---
-    is_ce_trendline = (
-        (df["High"].iloc[i - 2] < df["High"].iloc[i - 3])
-        and (row["Close"] > df["High"].iloc[i - 2])
-        and (row["Close"] > row["Open"])
-    )
     if (
-        is_ce_trendline
+        row["Close"] > swing_high
+        and row["Close"] > row["Open"]
         and row["TREND_15M"] == "UP"
         and row["ST_BULL"]
         and (row["Close"] > row["EMA20"] > row["EMA50"])
@@ -169,14 +164,9 @@ def run_backtest():
     ):
       signal_side = "CE"
 
-    # --- PE SETUP: Ascending Trendline (Higher Lows) Breakdown ---
-    is_pe_trendline = (
-        (df["Low"].iloc[i - 2] > df["Low"].iloc[i - 3])
-        and (row["Close"] < df["Low"].iloc[i - 2])
-        and (row["Close"] < row["Open"])
-    )
-    if (
-        is_pe_trendline
+    elif (
+        row["Close"] < swing_low
+        and row["Close"] < row["Open"]
         and row["TREND_15M"] == "DOWN"
         and (not row["ST_BULL"])
         and (row["Close"] < row["EMA20"] < row["EMA50"])
@@ -187,48 +177,20 @@ def run_backtest():
     if not signal_side:
       continue
 
-    # ==========================================
-    # 4. 50% RETRACEMENT ENTRY (NEXT 1-2 CANDLES)
-    # ==========================================
-    retrace_spot = (row["High"] + row["Low"]) / 2.0
-    entry_idx = None
-    entry_spot = None
-
-    for j in range(i + 1, min(i + 3, len(df) - MAX_HOLD_CANDLES)):
-      next_c = df.iloc[j]
-      if next_c.name.date() != row.name.date():
-        break
-
-      if signal_side == "CE":
-        if next_c["Low"] <= retrace_spot and next_c["Close"] > row["Low"]:
-          entry_idx = j
-          entry_spot = retrace_spot
-          break
-      elif signal_side == "PE":
-        if next_c["High"] >= retrace_spot and next_c["Close"] < row["High"]:
-          entry_idx = j
-          entry_spot = retrace_spot
-          break
-
-    if entry_idx is None:
-      continue
-
-    # ==========================================
-    # 5. TRADE SIMULATION (1:2 RR & TIME EXIT)
-    # ==========================================
-    spot_sl_move = SL_POINTS / DELTA
-    spot_tgt_move = TARGET_POINTS / DELTA
-
-    outcome = "TIME_EXIT"
+    # Direct Entry at Close of Breakout Candle
+    entry_spot = row["Close"]
+    current_sl_pts = -INITIAL_SL
+    max_favorable_pts = 0.0
     pnl_pts = 0.0
-    exit_idx = entry_idx + MAX_HOLD_CANDLES
+    outcome = "EOD_EXIT"
+    exit_idx = i + 1
 
-    for k in range(entry_idx + 1, min(entry_idx + MAX_HOLD_CANDLES + 1, len(df))):
+    for k in range(i + 1, len(df)):
       c = df.iloc[k]
-      if c.name.date() != df.iloc[entry_idx].name.date() or c.name.strftime(
-          "%H:%M"
-      ) >= "15:15":
-        exit_idx = k
+      exit_idx = k
+
+      # End of Day Force Exit at 15:15
+      if c.name.date() != row.name.date() or c.name.strftime("%H:%M") >= "15:15":
         move = (
             (c["Close"] - entry_spot)
             if signal_side == "CE"
@@ -239,40 +201,36 @@ def run_backtest():
         break
 
       if signal_side == "CE":
-        if c["Low"] <= (entry_spot - spot_sl_move):
-          outcome = "SL"
-          pnl_pts = -SL_POINTS
-          exit_idx = k
-          break
-        elif c["High"] >= (entry_spot + spot_tgt_move):
-          outcome = "TARGET"
-          pnl_pts = TARGET_POINTS
-          exit_idx = k
-          break
+        worst_pts = (c["Low"] - entry_spot) * DELTA
+        best_pts = (c["High"] - entry_spot) * DELTA
       else:
-        if c["High"] >= (entry_spot + spot_sl_move):
-          outcome = "SL"
-          pnl_pts = -SL_POINTS
-          exit_idx = k
-          break
-        elif c["Low"] <= (entry_spot - spot_tgt_move):
-          outcome = "TARGET"
-          pnl_pts = TARGET_POINTS
-          exit_idx = k
-          break
+        worst_pts = (entry_spot - c["High"]) * DELTA
+        best_pts = (entry_spot - c["Low"]) * DELTA
 
-    if outcome == "TIME_EXIT":
-      c_last = df.iloc[exit_idx]
-      move = (
-          (c_last["Close"] - entry_spot)
-          if signal_side == "CE"
-          else (entry_spot - c_last["Close"])
-      )
-      pnl_pts = move * DELTA
+      # Check if SL (Initial or Trailed) is Hit
+      if worst_pts <= current_sl_pts:
+        pnl_pts = current_sl_pts
+        outcome = "SL" if current_sl_pts < 0 else "TRAIL_SL"
+        break
+
+      # Update Max Favorable Excursion & Trailing SL
+      if best_pts > max_favorable_pts:
+        max_favorable_pts = best_pts
+        if max_favorable_pts >= TRAIL_TRIGGER:
+          # Move SL to Cost (0) first, then trail by TRAIL_DISTANCE
+          new_sl = max(0.0, max_favorable_pts - TRAIL_DISTANCE)
+          if new_sl > current_sl_pts:
+            current_sl_pts = new_sl
+
+      # Check Max Target Hit
+      if best_pts >= MAX_TARGET:
+        pnl_pts = MAX_TARGET
+        outcome = "MAX_TARGET"
+        break
 
     net_rupees = (pnl_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
     trades.append({
-        "date": df.iloc[entry_idx].name.strftime("%Y-%m-%d %H:%M"),
+        "date": row.name.strftime("%Y-%m-%d %H:%M"),
         "side": signal_side,
         "outcome": outcome,
         "pnl_pts": round(pnl_pts, 2),
@@ -281,38 +239,30 @@ def run_backtest():
     in_trade_until = exit_idx
 
   # ==========================================
-  # 6. GENERATE SUMMARY & TELEGRAM ALERT
+  # 4. SUMMARY REPORT
   # ==========================================
   res_df = pd.DataFrame(trades)
   if res_df.empty:
-    summary = "⚠️ Koi trade trigger nahi hua. ADX ya Body Ratio thoda relax karein."
-    print(summary)
-    send_telegram(summary)
+    print("No trades found.")
     return
 
   total_trades = len(res_df)
   wins = len(res_df[res_df["net_rs"] > 0])
-  losses = total_trades - wins
+  losses = len(res_df[res_df["net_rs"] < 0])
   win_rate = (wins / total_trades) * 100
   net_profit = res_df["net_rs"].sum()
-
-  tgt_hits = len(res_df[res_df["outcome"] == "TARGET"])
-  sl_hits = len(res_df[res_df["outcome"] == "SL"])
-  time_exits = len(res_df[~res_df["outcome"].isin(["TARGET", "SL"])])
+  best_trade = res_df["net_rs"].max()
 
   summary = (
-      f"📊 *NIFTY 5M SNIPER BACKTEST (OPTION B)*\n"
+      f"🚀 *NIFTY HIGH-PROFIT RUNNER (60 DAYS)*\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"🔹 *Setup:* Trendline + 50% Retracement + ADX>{ADX_THRESHOLD}\n"
-      f"🔹 *RR:* 1:2 ({int(SL_POINTS)}pt SL / {int(TARGET_POINTS)}pt Tgt)\n"
+      f"🔹 *Setup:* Direct Breakout + Trailing SL\n"
+      f"🔹 *Risk:* 15pt SL | *Max Tgt:* 90pt\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
       f"📌 *Total Trades:* {total_trades}\n"
       f"✅ *Wins:* {wins} | ❌ *Losses:* {losses}\n"
       f"🎯 *Win Rate:* {win_rate:.2f}%\n"
-      f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"🚀 *Target Hits:* {tgt_hits}\n"
-      f"🛑 *SL Hits:* {sl_hits}\n"
-      f"⏳ *Time/EOD Exits:* {time_exits}\n"
+      f"🏆 *Best Single Trade:* ₹{best_trade:,.2f}\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
       f"💰 *Net Profit (1 Lot):* ₹{net_profit:,.2f}"
   )
