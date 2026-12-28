@@ -1,205 +1,290 @@
+from datetime import datetime
 import os
-import datetime
+import numpy as np
+import pandas as pd
 import pytz
 import requests
 import yfinance as yf
-import pandas as pd
-import numpy as np
 
-# Telegram Secrets
-BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-
-# Final Locked Strategy Parameters (#17 Backtest: 59.00% Win Rate)
-MIN_EMA_GAP = 15.0
-MIN_BODY_RATIO = 0.60
+# ==========================================
+# 1. CONFIGURATION (40K+ PRO-COMBO LIVE BOT)
+# ==========================================
+SYMBOL = "^NSEI"
 LOT_SIZE = 65
-OPTION_SL = 15
-OPTION_TARGET = 30
+INITIAL_SL = 15.0  # Option SL: 15 pts
+LOCK_PROFIT_AT = 28.0  # +28 pts par +22 pts lock
+MAX_TARGET = 90.0  # Max Target: 90 pts
 
-def send_telegram(message):
-    if not BOT_TOKEN or not CHAT_ID:
-        print("Telegram credentials missing!")
-        return
-    url = "https://api.telegram.org/bot" + str(BOT_TOKEN) + "/sendMessage"
-    payload = {"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"}
-    try:
-        requests.post(url, json=payload, timeout=10)
-    except Exception as e:
-        print(f"Telegram error: {e}")
+# Strategy Filters (Exact match with 40K+ backtest)
+ADX_THRESHOLD = 19
+EMA_GAP_MIN = 14.0
+BODY_RATIO_MIN = 0.60
+CE_RSI_RANGE = (50, 75)
+PE_RSI_RANGE = (25, 46)
 
-def calculate_rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0)
-    loss = -1 * delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
-    rs = avg_gain / avg_loss
-    return 100 - (100 / (1 + rs))
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+STATE_FILE = "last_nifty_alert.txt"
 
-def add_supertrend(df, period=10, multiplier=3):
-    high = df['High']
-    low = df['Low']
-    close = df['Close']
-    
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
-    
-    hl2 = (high + low) / 2
-    upperband = hl2 + (multiplier * atr)
-    lowerband = hl2 - (multiplier * atr)
-    
-    st_dir = [1] * len(df)
-    final_ub = upperband.copy()
-    final_lb = lowerband.copy()
-    
-    for i in range(1, len(df)):
-        if close.iloc[i-1] <= final_ub.iloc[i-1]:
-            final_ub.iloc[i] = min(upperband.iloc[i], final_ub.iloc[i-1])
-        else:
-            final_ub.iloc[i] = upperband.iloc[i]
-            
-        if close.iloc[i-1] >= final_lb.iloc[i-1]:
-            final_lb.iloc[i] = max(lowerband.iloc[i], final_lb.iloc[i-1])
-        else:
-            final_lb.iloc[i] = lowerband.iloc[i]
-            
-        if st_dir[i-1] == 1 and close.iloc[i] < final_lb.iloc[i]:
-            st_dir[i] = -1
-        elif st_dir[i-1] == -1 and close.iloc[i] > final_ub.iloc[i]:
-            st_dir[i] = 1
-        else:
-            st_dir[i] = st_dir[i-1]
-            
-    df['ST_DIR'] = st_dir
-    return df
 
-def run_bot():
-    ist = pytz.timezone("Asia/Kolkata")
-    now = datetime.datetime.now(ist)
-    current_time = now.strftime("%H:%M")
+# ==========================================
+# 2. INDICATOR CALCULATIONS
+# ==========================================
+def compute_indicators(df_5m, df_15m):
+  df_5m["EMA20"] = df_5m["Close"].ewm(span=20, adjust=False).mean()
+  df_5m["EMA50"] = df_5m["Close"].ewm(span=50, adjust=False).mean()
 
-    # Trading Window: 10:15 AM to 2:45 PM IST (Skip 1:55 PM spike)
-    in_hours = ((now.hour == 10 and now.minute >= 15) or 
-                (11 <= now.hour <= 13) or 
-                (now.hour == 14 and now.minute <= 45))
-    is_skip_spike = (now.hour == 13 and 55 <= now.minute <= 59)
+  # RSI (14)
+  delta = df_5m["Close"].diff()
+  gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+  loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+  rs = gain / loss
+  df_5m["RSI"] = 100 - (100 / (1 + rs))
 
-    if not in_hours or is_skip_spike:
-        print(f"Outside trading window: {current_time} IST")
-        return
+  # ADX (14)
+  high, low, close = df_5m["High"], df_5m["Low"], df_5m["Close"]
+  plus_dm = high.diff()
+  minus_dm = low.diff()
+  plus_dm[plus_dm < 0] = 0
+  minus_dm[minus_dm > 0] = 0
+  minus_dm = abs(minus_dm)
 
-    # Fetch 5-minute Nifty data
-    df = yf.download("^NSEI", period="5d", interval="5m", progress=False)
-    if df.empty or len(df) < 60:
-        print("Not enough data fetched.")
-        return
+  tr = pd.concat(
+      [high - low, abs(high - close.shift(1)), abs(low - close.shift(1))],
+      axis=1,
+  ).max(axis=1)
+  atr = tr.rolling(14).mean()
+  plus_di = 100 * (plus_dm.rolling(14).mean() / atr)
+  minus_di = 100 * (minus_dm.rolling(14).mean() / atr)
+  dx = (abs(plus_di - minus_di) / abs(plus_di + minus_di)) * 100
+  df_5m["ADX"] = dx.rolling(14).mean()
 
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-
-    df.index = df.index.tz_convert(ist)
-
-    # 5-Minute Indicators
-    df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
-    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
-    df["RSI"] = calculate_rsi(df["Close"], 14)
-    df = add_supertrend(df, period=10, multiplier=3)
-
-    # 15-Minute Completed Candle Trend Filter
-    df_15m = df.resample('15min', offset='15min').agg({
-        'Open': 'first',
-        'High': 'max',
-        'Low': 'min',
-        'Close': 'last'
-    }).dropna()
-
-    df_15m['EMA20_15M'] = df_15m['Close'].ewm(span=20, adjust=False).mean()
-    df_15m['EMA50_15M'] = df_15m['Close'].ewm(span=50, adjust=False).mean()
-    df_15m['TREND_15M'] = np.where(df_15m['EMA20_15M'] > df_15m['EMA50_15M'], 1, -1)
-    df_15m['TREND_15M_COMPLETED'] = df_15m['TREND_15M'].shift(1)
-    df = pd.merge_asof(df, df_15m[['TREND_15M_COMPLETED']], left_index=True, right_index=True, direction='backward')
-
-    # Last completed 5-min candle (-2) and previous 3 candles (-5:-2)
-    curr = df.iloc[-2]
-    prev_3 = df.iloc[-5:-2]
-    candle_ts = df.index[-2]
-    candle_time = candle_ts.strftime("%H:%M")
-
-    if candle_ts.hour == 13 and candle_ts.minute == 55:
-        print("[13:55] Skipped: 1:55 PM spike filter.")
-        return
-
-    if pd.isna(curr['TREND_15M_COMPLETED']):
-        print("15m trend data unavailable.")
-        return
-
-    open_p = float(curr["Open"])
-    high_p = float(curr["High"])
-    low_p = float(curr["Low"])
-    close_p = float(curr["Close"])
-    ema20 = float(curr["EMA20"])
-    ema50 = float(curr["EMA50"])
-    rsi = float(curr["RSI"])
-    st_dir = int(curr["ST_DIR"])
-    trend_15m = int(curr["TREND_15M_COMPLETED"])
-
-    # Filter 1: EMA Gap >= 15
-    ema_gap = abs(ema20 - ema50)
-    if ema_gap < MIN_EMA_GAP:
-        print(f"[{candle_time}] Skipped: EMA Gap {ema_gap:.2f} < {MIN_EMA_GAP}")
-        return
-
-    # Filter 2: 60% Body Ratio
-    candle_range = high_p - low_p
-    if candle_range == 0:
-        print(f"[{candle_time}] Skipped: Zero candle range")
-        return
-
-    body_ratio = abs(close_p - open_p) / candle_range
-    if body_ratio < MIN_BODY_RATIO:
-        print(f"[{candle_time}] Skipped: Body ratio {body_ratio:.2f} < {MIN_BODY_RATIO}")
-        return
-
-    swing_high = float(prev_3["High"].max())
-    swing_low = float(prev_3["Low"].min())
-    atm_strike = round(close_p / 50) * 50
-
-    signal = None
-    if (close_p > open_p and close_p > swing_high and ema20 > ema50 and 
-        st_dir == 1 and trend_15m == 1 and 50 <= rsi <= 75):
-        signal = "BUY CE (CALL)"
-        strike_text = f"{atm_strike} CE"
-    elif (close_p < open_p and close_p < swing_low and ema20 < ema50 and 
-          st_dir == -1 and trend_15m == -1 and 25 <= rsi <= 45):
-        signal = "BUY PE (PUT)"
-        strike_text = f"{atm_strike} PE"
-
-    if signal:
-        msg = (
-            f"🚨 *NIFTY 5-MIN PRO ALERT* 🚨\n\n"
-            f"📌 *Signal:* {signal}\n"
-            f"🎯 *Strike:* `{strike_text}` (1 Lot = {LOT_SIZE} Qty)\n"
-            f"⏰ *Candle Time:* {candle_time} IST\n"
-            f"📊 *Nifty Spot:* {close_p:.2f}\n\n"
-            f"📈 *Confirmed Filters:*\n"
-            f"• 5m & 15m Trend: Aligned ✅\n"
-            f"• Supertrend (10,3): Aligned ✅\n"
-            f"• EMA Gap: {ema_gap:.1f} pts\n"
-            f"• Body Ratio: {body_ratio*100:.0f}%\n"
-            f"• RSI (14): {rsi:.1f}\n\n"
-            f"🛡 *Risk Management:*\n"
-            f"• *Stoploss:* {OPTION_SL} pts (Option)\n"
-            f"• *Target:* {OPTION_TARGET} pts (Option)\n"
-            f"• *Time Exit:* 30 mins (6 candles)"
-        )
-        send_telegram(msg)
-        print(f"Alert sent: {signal} at {candle_time}")
+  # Supertrend (10, 3)
+  hl2 = (high + low) / 2
+  atr_st = tr.rolling(10).mean()
+  upperband = hl2 + (3 * atr_st)
+  lowerband = hl2 - (3 * atr_st)
+  st = [True] * len(df_5m)
+  for i in range(1, len(df_5m)):
+    if close.iloc[i] > upperband.iloc[i - 1]:
+      st[i] = True
+    elif close.iloc[i] < lowerband.iloc[i - 1]:
+      st[i] = False
     else:
-        print(f"[{candle_time}] No breakout signal.")
+      st[i] = st[i - 1]
+      if st[i] and lowerband.iloc[i] < lowerband.iloc[i - 1]:
+        lowerband.iloc[i] = lowerband.iloc[i - 1]
+      if not st[i] and upperband.iloc[i] > upperband.iloc[i - 1]:
+        upperband.iloc[i] = upperband.iloc[i - 1]
+  df_5m["ST_BULL"] = st
+
+  # 15m Trend Alignment
+  df_15m["EMA20_15m"] = df_15m["Close"].ewm(span=20, adjust=False).mean()
+  df_15m["EMA50_15m"] = df_15m["Close"].ewm(span=50, adjust=False).mean()
+  df_15m["TREND_15M"] = np.where(
+      (df_15m["Close"] > df_15m["EMA20_15m"])
+      & (df_15m["EMA20_15m"] > df_15m["EMA50_15m"]),
+      "UP",
+      np.where(
+          (df_15m["Close"] < df_15m["EMA20_15m"])
+          & (df_15m["EMA20_15m"] < df_15m["EMA50_15m"]),
+          "DOWN",
+          "SIDEWAYS",
+      ),
+  )
+
+  df_15m_shifted = df_15m[["TREND_15M"]].shift(1)
+  df_5m = pd.merge_asof(
+      df_5m.sort_index(),
+      df_15m_shifted.sort_index(),
+      left_index=True,
+      right_index=True,
+      direction="backward",
+  )
+  return df_5m
+
+
+# ==========================================
+# 3. LIVE SIGNAL CHECKER
+# ==========================================
+def check_signal():
+  ist = pytz.timezone("Asia/Kolkata")
+  now_ist = datetime.now(ist)
+  curr_time_str = now_ist.strftime("%H:%M")
+
+  # Market hours check (09:30 to 14:50 IST, Mon-Fri)
+  if now_ist.weekday() >= 5 or not ("09:30" <= curr_time_str <= "14:50"):
+    print(f"[{curr_time_str} IST] Outside trading window. Skipping.")
+    return
+
+  df_5m = yf.download(
+      SYMBOL, period="5d", interval="5m", progress=False, auto_adjust=True
+  )
+  df_15m = yf.download(
+      SYMBOL, period="5d", interval="15m", progress=False, auto_adjust=True
+  )
+
+  if df_5m.empty or df_15m.empty:
+    print("Failed to fetch market data.")
+    return
+
+  if isinstance(df_5m.columns, pd.MultiIndex):
+    df_5m.columns = df_5m.columns.get_level_values(0)
+  if isinstance(df_15m.columns, pd.MultiIndex):
+    df_15m.columns = df_15m.columns.get_level_values(0)
+
+  df_5m.index = df_5m.index.tz_convert("Asia/Kolkata")
+  df_15m.index = df_15m.index.tz_convert("Asia/Kolkata")
+
+  df = compute_indicators(df_5m, df_15m).dropna()
+  if len(df) < 10:
+    return
+
+  # Latest completed 5m candle
+  last_ts = df.index[-1]
+  if (now_ist - last_ts).total_seconds() < 280:
+    idx = len(df) - 2
+  else:
+    idx = len(df) - 1
+
+  row = df.iloc[idx]
+  candle_time_id = row.name.strftime("%Y-%m-%d %H:%M")
+  candle_hhmm = row.name.strftime("%H:%M")
+  today_date = row.name.date()
+
+  # Duplicate alert prevention
+  if os.path.exists(STATE_FILE):
+    with open(STATE_FILE, "r") as f:
+      if f.read().strip() == candle_time_id:
+        print(f"Alert already sent for candle {candle_time_id}.")
+        return
+
+  candle_range = row["High"] - row["Low"]
+  if candle_range == 0:
+    return
+  body_ratio = abs(row["Close"] - row["Open"]) / candle_range
+
+  signal_side = None
+  setup_type = None
+
+  # ------------------------------------------
+  # ENGINE 1: MORNING 15M ORB (09:30 - 10:25)
+  # ------------------------------------------
+  if "09:30" <= candle_hhmm <= "10:25":
+    today_df = df[df.index.date == today_date]
+    morning_candles = today_df.between_time("09:15", "09:25")
+    if len(morning_candles) >= 3:
+      orb_h = morning_candles["High"].max()
+      orb_l = morning_candles["Low"].min()
+      orb_rng = orb_h - orb_l
+
+      if orb_rng <= 110.0 and row["ADX"] >= 19 and body_ratio >= 0.58:
+        if (
+            row["Close"] > orb_h
+            and row["Close"] > row["Open"]
+            and row["ST_BULL"]
+            and row["TREND_15M"] == "UP"
+        ):
+          signal_side = "CE"
+          setup_type = "🌅 MORNING 15M ORB BREAKOUT"
+        elif (
+            row["Close"] < orb_l
+            and row["Close"] < row["Open"]
+            and (not row["ST_BULL"])
+            and row["TREND_15M"] == "DOWN"
+        ):
+          signal_side = "PE"
+          setup_type = "🌅 MORNING 15M ORB BREAKDOWN"
+
+  # ------------------------------------------
+  # ENGINE 2: DAY TREND CONTINUATION (10:00 - 14:45)
+  # ------------------------------------------
+  if signal_side is None and ("10:00" <= candle_hhmm <= "14:45"):
+    ema_gap = abs(row["EMA20"] - row["EMA50"])
+    if (
+        row["ADX"] >= ADX_THRESHOLD
+        and body_ratio >= BODY_RATIO_MIN
+        and ema_gap >= EMA_GAP_MIN
+    ):
+      swing_high = df["High"].iloc[idx - 3 : idx].max()
+      swing_low = df["Low"].iloc[idx - 3 : idx].min()
+
+      if (
+          row["Close"] > swing_high
+          and row["Close"] > row["Open"]
+          and row["TREND_15M"] == "UP"
+          and row["ST_BULL"]
+          and (row["Close"] > row["EMA20"] > row["EMA50"])
+          and (CE_RSI_RANGE[0] <= row["RSI"] <= CE_RSI_RANGE[1])
+      ):
+        signal_side = "CE"
+        setup_type = "📈 DAY TREND BREAKOUT"
+
+      elif (
+          row["Close"] < swing_low
+          and row["Close"] < row["Open"]
+          and row["TREND_15M"] == "DOWN"
+          and (not row["ST_BULL"])
+          and (row["Close"] < row["EMA20"] < row["EMA50"])
+          and (PE_RSI_RANGE[0] <= row["RSI"] <= PE_RSI_RANGE[1])
+      ):
+        signal_side = "PE"
+        setup_type = "📉 DAY TREND BREAKDOWN"
+
+  if not signal_side:
+    print(f"[{candle_time_id}] No signal. Spot: {row['Close']:.2f}")
+    return
+
+  # ------------------------------------------
+  # SEND TELEGRAM ALERT
+  # ------------------------------------------
+  spot_price = row["Close"]
+  atm_strike = round(spot_price / 50) * 50
+
+  msg = (
+      f"🚨 *NIFTY 40K+ PRO-COMBO ALERT* 🚨\n"
+      f"━━━━━━━━━━━━━━━━━━━━\n"
+      f"⚡ *Setup:* {setup_type}\n"
+      f"🎯 *Action:* BUY *{atm_strike} {signal_side}* (ATM)\n"
+      f"🕒 *Candle Time:* {candle_hhmm} IST\n"
+      f"📍 *Nifty Spot:* {spot_price:,.2f}\n"
+      f"━━━━━━━━━━━━━━━━━━━━\n"
+      f"📊 *Confirmations:*\n"
+      f"• 15m Trend: *{row['TREND_15M']}* | ADX: *{row['ADX']:.1f}*\n"
+      f"• RSI: *{row['RSI']:.1f}* | Body: *{body_ratio*100:.0f}%*\n"
+      f"━━━━━━━━━━━━━━━━━━━━\n"
+      f"🛡️ *Risk Management (1 Lot = 65 Qty):*\n"
+      f"• ❌ *Initial SL:* -15 pts (₹975)\n"
+      f"• 🔒 *Profit Lock:* +28 pts par SL ko +22 pts par laayein\n"
+      f"• 🚀 *Trail / Max Target:* +90 pts (10pt trail)\n"
+      f"• ⏳ *Time Exit:* 60 mins (agar +28 pts na aaye)"
+  )
+
+  send_telegram(msg)
+  with open(STATE_FILE, "w") as f:
+    f.write(candle_time_id)
+  print(f"Alert sent for {candle_time_id}: {atm_strike} {signal_side}")
+
+
+# ==========================================
+# 4. TELEGRAM SENDER (100% VERIFIED URL)
+# ==========================================
+def send_telegram(msg):
+  if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+    print("Error: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID missing in Secrets!")
+    return
+
+  url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+  response = requests.post(
+      url,
+      json={
+          "chat_id": TELEGRAM_CHAT_ID,
+          "text": msg,
+          "parse_mode": "Markdown",
+      },
+  )
+  print(f"Telegram API Status: {response.status_code} | {response.text}")
+
 
 if __name__ == "__main__":
-    run_bot()
+  check_signal()
