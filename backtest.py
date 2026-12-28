@@ -9,20 +9,20 @@ import yfinance as yf
 # ==========================================
 SYMBOL = "^NSEI"
 LOT_SIZE = 65
-INITIAL_SL = 15.0  # Max Loss: 15 pts (Rs 975)
-LOCK_PROFIT_AT = 30.0  # +30 pts aate hi +25 pts profit lock ho jayega
-TRAIL_GAP = 10.0  # +30 ke baad har move par 10 pt tight trail
-MAX_TARGET = 75.0  # Max Target: 75 pts (Rs 4,875 -> 1:5 RR)
-MAX_HOLD_CANDLES = 12  # 60 mins max hold if neither SL nor 30pt hit
+INITIAL_SL = 15.0  # Max Loss: 15 pts (Rs 975/lot)
+LOCK_PROFIT_AT = 28.0  # +28 pts aate hi +22 pts profit lock
+TRAIL_GAP = 10.0  # +28 ke baad har move par 10 pt tight trail
+MAX_TARGET = 85.0  # Max Target: 85 pts (Rs 5,525/lot)
+MAX_HOLD_CANDLES = 12  # 60 mins max hold
 BROKERAGE_PER_TRADE = 70.0
 DELTA = 0.50
 
 # Filters
-ADX_THRESHOLD = 18
-EMA_GAP_MIN = 15.0
+ADX_THRESHOLD = 19
+EMA_GAP_MIN = 14.0
 BODY_RATIO_MIN = 0.60
 CE_RSI_RANGE = (50, 75)
-PE_RSI_RANGE = (25, 45)
+PE_RSI_RANGE = (25, 46)
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
@@ -106,7 +106,7 @@ def compute_indicators(df_5m, df_15m):
 
 
 # ==========================================
-# 3. BACKTEST ENGINE (15M ORB + HYBRID TREND)
+# 3. BACKTEST ENGINE (FILTERED ORB + TREND)
 # ==========================================
 def run_backtest():
   print("Fetching 60 days Nifty 5m & 15m data...")
@@ -125,14 +125,17 @@ def run_backtest():
   df_5m.index = df_5m.index.tz_convert("Asia/Kolkata")
   df_15m.index = df_15m.index.tz_convert("Asia/Kolkata")
 
-  # Calculate Morning 15m ORB High/Low (09:15 to 09:30 -> first three 5m candles: 09:15, 09:20, 09:25)
+  # Morning 15m ORB High/Low (09:15 to 09:30)
   orb_levels = {}
   for date, group in df_5m.groupby(df_5m.index.date):
     morning_candles = group.between_time("09:15", "09:25")
     if len(morning_candles) >= 3:
+      orb_h = morning_candles["High"].max()
+      orb_l = morning_candles["Low"].min()
       orb_levels[date] = {
-          "high": morning_candles["High"].max(),
-          "low": morning_candles["Low"].min(),
+          "high": orb_h,
+          "low": orb_l,
+          "range": orb_h - orb_l,
           "traded": False,
       }
 
@@ -158,42 +161,42 @@ def run_backtest():
     setup_type = None
 
     # ------------------------------------------
-    # ENGINE 1: MORNING 15M ORB (09:30 to 10:30)
+    # ENGINE 1: STRICT FILTERED 15M ORB (09:30 - 10:15)
+    # Only trade tight ORB (< 75 spot pts) + 15m Trend Aligned + ADX >= 20
     # ------------------------------------------
     if (
-        "09:30" <= curr_time <= "10:30"
+        "09:30" <= curr_time <= "10:15"
         and curr_date in orb_levels
         and not orb_levels[curr_date]["traded"]
     ):
       orb_h = orb_levels[curr_date]["high"]
       orb_l = orb_levels[curr_date]["low"]
+      orb_rng = orb_levels[curr_date]["range"]
 
-      # ORB Bullish Breakout (with Supertrend & strong candle confirmation)
-      if (
-          row["Close"] > orb_h
-          and row["Close"] > row["Open"]
-          and body_ratio >= 0.55
-          and row["ST_BULL"]
-      ):
-        signal_side = "CE"
-        setup_type = "ORB"
-        orb_levels[curr_date]["traded"] = True
-
-      # ORB Bearish Breakdown
-      elif (
-          row["Close"] < orb_l
-          and row["Close"] < row["Open"]
-          and body_ratio >= 0.55
-          and (not row["ST_BULL"])
-      ):
-        signal_side = "PE"
-        setup_type = "ORB"
-        orb_levels[curr_date]["traded"] = True
+      if orb_rng <= 75.0 and row["ADX"] >= 20 and body_ratio >= 0.60:
+        if (
+            row["Close"] > orb_h
+            and row["Close"] > row["Open"]
+            and row["ST_BULL"]
+            and row["TREND_15M"] == "UP"
+        ):
+          signal_side = "CE"
+          setup_type = "ORB"
+          orb_levels[curr_date]["traded"] = True
+        elif (
+            row["Close"] < orb_l
+            and row["Close"] < row["Open"]
+            and (not row["ST_BULL"])
+            and row["TREND_15M"] == "DOWN"
+        ):
+          signal_side = "PE"
+          setup_type = "ORB"
+          orb_levels[curr_date]["traded"] = True
 
     # ------------------------------------------
-    # ENGINE 2: HYBRID TREND (10:15 to 14:45)
+    # ENGINE 2: DAY TREND CONTINUATION (10:00 - 14:45)
     # ------------------------------------------
-    if signal_side is None and ("10:15" <= curr_time <= "14:45"):
+    if signal_side is None and ("10:00" <= curr_time <= "14:45"):
       ema_gap = abs(row["EMA20"] - row["EMA50"])
       if (
           row["ADX"] >= ADX_THRESHOLD
@@ -229,7 +232,7 @@ def run_backtest():
       continue
 
     # ------------------------------------------
-    # TRADE EXECUTION (LOCK +25 AT +30, TRAIL TO 75)
+    # TRADE EXECUTION
     # ------------------------------------------
     entry_spot = row["Close"]
     current_sl_pts = -INITIAL_SL
@@ -267,7 +270,7 @@ def run_backtest():
       if best_pts > max_favorable_pts:
         max_favorable_pts = best_pts
         if max_favorable_pts >= LOCK_PROFIT_AT:
-          new_sl = max(25.0, max_favorable_pts - TRAIL_GAP)
+          new_sl = max(22.0, max_favorable_pts - TRAIL_GAP)
           if new_sl > current_sl_pts:
             current_sl_pts = new_sl
 
@@ -286,19 +289,19 @@ def run_backtest():
         outcome = "TIME_EXIT"
         break
 
-    net_rupees = (pnl_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
+    net_rupees_1lot = (pnl_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
     trades.append({
         "date": row.name.strftime("%Y-%m-%d %H:%M"),
         "type": setup_type,
         "side": signal_side,
         "outcome": outcome,
         "pnl_pts": round(pnl_pts, 2),
-        "net_rs": round(net_rupees, 2),
+        "net_rs": round(net_rupees_1lot, 2),
     })
     in_trade_until = exit_idx
 
   # ==========================================
-  # 4. SUMMARY REPORT (COMBINED + BREAKDOWN)
+  # 4. SUMMARY REPORT (1 LOT vs SMART 2-LOT SCALING)
   # ==========================================
   res_df = pd.DataFrame(trades)
   if res_df.empty:
@@ -309,8 +312,15 @@ def run_backtest():
   wins = len(res_df[res_df["net_rs"] > 0])
   losses = len(res_df[res_df["net_rs"] <= 0])
   win_rate = (wins / total_trades) * 100
-  net_profit = res_df["net_rs"].sum()
-  best_trade = res_df["net_rs"].max()
+  net_profit_1lot = res_df["net_rs"].sum()
+
+  # Simulate Smart Scaling: Start with 1 Lot; once profit >= 15,000, trade 2 Lots
+  cum_pnl = 0.0
+  for _, t in res_df.iterrows():
+    lots = 2 if cum_pnl >= 15000 else 1
+    # Brokerage scales slightly with 2 lots (~Rs 90 instead of 70)
+    trade_pnl = (t["pnl_pts"] * LOT_SIZE * lots) - (90.0 if lots == 2 else 70.0)
+    cum_pnl += trade_pnl
 
   orb_df = res_df[res_df["type"] == "ORB"]
   trend_df = res_df[res_df["type"] == "TREND"]
@@ -318,18 +328,18 @@ def run_backtest():
   trend_pnl = trend_df["net_rs"].sum() if not trend_df.empty else 0
 
   summary = (
-      f"⚡ *NIFTY 15M ORB + HYBRID COMBO (60 DAYS)*\n"
+      f"🚀 *NIFTY PRO-COMBO BACKTEST (60 DAYS)*\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
       f"📌 *Total Trades:* {total_trades} (ORB: {len(orb_df)} | Trend:"
       f" {len(trend_df)})\n"
       f"✅ *Wins:* {wins} | ❌ *Losses:* {losses}\n"
       f"🎯 *Win Rate:* {win_rate:.2f}%\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"🌅 *Morning 15m ORB Profit:* ₹{orb_pnl:,.2f}\n"
-      f"📈 *Day Trend Profit:* ₹{trend_pnl:,.2f}\n"
-      f"🏆 *Best Single Trade:* ₹{best_trade:,.2f}\n"
+      f"🌅 *Filtered ORB (1 Lot):* ₹{orb_pnl:,.2f}\n"
+      f"📈 *Day Trend (1 Lot):* ₹{trend_pnl:,.2f}\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"💰 *TOTAL NET PROFIT (1 Lot):* ₹{net_profit:,.2f}"
+      f"💰 *Net Profit (Flat 1 Lot):* ₹{net_profit_1lot:,.2f}\n"
+      f"🔥 *Smart Scaled (1->2 Lots):* ₹{cum_pnl:,.2f}"
   )
 
   print(summary)
