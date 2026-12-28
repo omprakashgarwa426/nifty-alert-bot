@@ -5,7 +5,7 @@ import requests
 import yfinance as yf
 
 # ==========================================
-# 1. CONFIGURATION & PARAMETERS
+# 1. CONFIGURATION & PARAMETERS (OPTION B)
 # ==========================================
 SYMBOL = "^NSEI"
 LOT_SIZE = 65
@@ -15,10 +15,10 @@ MAX_HOLD_CANDLES = 9  # 45 minutes (9 candles of 5m)
 BROKERAGE_PER_TRADE = 70.0  # Approx brokerage + taxes per round trade
 DELTA = 0.50  # ATM Option Delta approximation
 
-# Strategy Filters
-ADX_THRESHOLD = 25
-BODY_RATIO_MIN = 0.65
-EMA_GAP_MIN = 15.0
+# Strategy Filters (Option B: Balanced High-Profit)
+ADX_THRESHOLD = 22
+BODY_RATIO_MIN = 0.60
+EMA_GAP_MIN = 10.0
 CE_RSI_RANGE = (50, 72)
 PE_RSI_RANGE = (28, 48)
 TRADING_START = "10:15"
@@ -301,7 +301,7 @@ def run_backtest():
   time_exits = len(res_df[~res_df["outcome"].isin(["TARGET", "SL"])])
 
   summary = (
-      f"📊 *NIFTY 5M SNIPER BACKTEST (60 DAYS)*\n"
+      f"📊 *NIFTY 5M SNIPER BACKTEST (OPTION B)*\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
       f"🔹 *Setup:* Trendline + 50% Retracement + ADX>{ADX_THRESHOLD}\n"
       f"🔹 *RR:* 1:2 ({int(SL_POINTS)}pt SL / {int(TARGET_POINTS)}pt Tgt)\n"
