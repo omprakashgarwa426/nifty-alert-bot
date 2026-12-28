@@ -5,14 +5,14 @@ import requests
 import yfinance as yf
 
 # ==========================================
-# 1. CONFIGURATION & PARAMETERS
+# 1. CONFIGURATION & PARAMETERS (40K+ EDITION)
 # ==========================================
 SYMBOL = "^NSEI"
 LOT_SIZE = 65
 INITIAL_SL = 15.0  # Max Loss: 15 pts (Rs 975/lot)
 LOCK_PROFIT_AT = 28.0  # +28 pts aate hi +22 pts profit lock
 TRAIL_GAP = 10.0  # +28 ke baad har move par 10 pt tight trail
-MAX_TARGET = 85.0  # Max Target: 85 pts (Rs 5,525/lot)
+MAX_TARGET = 90.0  # Max Target: 90 pts (Rs 5,850/lot)
 MAX_HOLD_CANDLES = 12  # 60 mins max hold
 BROKERAGE_PER_TRADE = 70.0
 DELTA = 0.50
@@ -23,6 +23,9 @@ EMA_GAP_MIN = 14.0
 BODY_RATIO_MIN = 0.60
 CE_RSI_RANGE = (50, 75)
 PE_RSI_RANGE = (25, 46)
+
+# Scaling Rule: Start 1 Lot -> Shift to 2 Lots once profit hits Rs 10,000
+SCALE_PROFIT_THRESHOLD = 10000.0
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
@@ -106,7 +109,7 @@ def compute_indicators(df_5m, df_15m):
 
 
 # ==========================================
-# 3. BACKTEST ENGINE (FILTERED ORB + TREND)
+# 3. BACKTEST ENGINE (EXPANDED ORB + TREND)
 # ==========================================
 def run_backtest():
   print("Fetching 60 days Nifty 5m & 15m data...")
@@ -161,11 +164,11 @@ def run_backtest():
     setup_type = None
 
     # ------------------------------------------
-    # ENGINE 1: STRICT FILTERED 15M ORB (09:30 - 10:15)
-    # Only trade tight ORB (< 75 spot pts) + 15m Trend Aligned + ADX >= 20
+    # ENGINE 1: EXPANDED FILTERED 15M ORB (09:30 - 10:25)
+    # Range up to 110 spot pts + ADX >= 19 + Supertrend & 15m Trend Aligned
     # ------------------------------------------
     if (
-        "09:30" <= curr_time <= "10:15"
+        "09:30" <= curr_time <= "10:25"
         and curr_date in orb_levels
         and not orb_levels[curr_date]["traded"]
     ):
@@ -173,7 +176,7 @@ def run_backtest():
       orb_l = orb_levels[curr_date]["low"]
       orb_rng = orb_levels[curr_date]["range"]
 
-      if orb_rng <= 75.0 and row["ADX"] >= 20 and body_ratio >= 0.60:
+      if orb_rng <= 110.0 and row["ADX"] >= 19 and body_ratio >= 0.58:
         if (
             row["Close"] > orb_h
             and row["Close"] > row["Open"]
@@ -314,11 +317,10 @@ def run_backtest():
   win_rate = (wins / total_trades) * 100
   net_profit_1lot = res_df["net_rs"].sum()
 
-  # Simulate Smart Scaling: Start with 1 Lot; once profit >= 15,000, trade 2 Lots
+  # Simulate Smart Scaling: Start with 1 Lot; once profit >= 10,000, trade 2 Lots
   cum_pnl = 0.0
   for _, t in res_df.iterrows():
-    lots = 2 if cum_pnl >= 15000 else 1
-    # Brokerage scales slightly with 2 lots (~Rs 90 instead of 70)
+    lots = 2 if cum_pnl >= SCALE_PROFIT_THRESHOLD else 1
     trade_pnl = (t["pnl_pts"] * LOT_SIZE * lots) - (90.0 if lots == 2 else 70.0)
     cum_pnl += trade_pnl
 
@@ -328,7 +330,7 @@ def run_backtest():
   trend_pnl = trend_df["net_rs"].sum() if not trend_df.empty else 0
 
   summary = (
-      f"🚀 *NIFTY PRO-COMBO BACKTEST (60 DAYS)*\n"
+      f"🔥 *NIFTY 40K+ PRO-COMBO BACKTEST (60 DAYS)*\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
       f"📌 *Total Trades:* {total_trades} (ORB: {len(orb_df)} | Trend:"
       f" {len(trend_df)})\n"
@@ -339,7 +341,7 @@ def run_backtest():
       f"📈 *Day Trend (1 Lot):* ₹{trend_pnl:,.2f}\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
       f"💰 *Net Profit (Flat 1 Lot):* ₹{net_profit_1lot:,.2f}\n"
-      f"🔥 *Smart Scaled (1->2 Lots):* ₹{cum_pnl:,.2f}"
+      f"🚀 *Smart Scaled (1->2 Lots):* ₹{cum_pnl:,.2f}"
   )
 
   print(summary)
