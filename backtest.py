@@ -5,23 +5,24 @@ import requests
 import yfinance as yf
 
 # ==========================================
-# 1. HIGH-PROFIT CONFIGURATION (TRAILING RUNNER)
+# 1. SUPER-RUNNER HIGH-PROFIT CONFIGURATION
 # ==========================================
 SYMBOL = "^NSEI"
 LOT_SIZE = 65
 INITIAL_SL = 15.0  # Max Risk: 15 pts (Rs 975)
-TRAIL_TRIGGER = 20.0  # +20 pts profit par SL Cost par aa jayega
-TRAIL_DISTANCE = 15.0  # High se 15 pts neeche SL trail hoga
-MAX_TARGET = 90.0  # Max Target: 90 pts (Rs 5,850 -> 1:6 RR)
+TRAIL_TRIGGER = 25.0  # +25 pts profit par SL Cost par aayega
+TRAIL_DISTANCE = 20.0  # High se 20 pts neeche SL trail hoga (more breathing room)
+MAX_TARGET = 120.0  # Max Target: 120 pts (Rs 7,800 -> 1:8 RR)
 BROKERAGE_PER_TRADE = 70.0
 DELTA = 0.50
 
-# Filters (Balanced for High Frequency + Trending Moves)
-ADX_THRESHOLD = 20
-BODY_RATIO_MIN = 0.60
-CE_RSI_RANGE = (52, 75)
-PE_RSI_RANGE = (25, 48)
-TRADING_START = "09:30"
+# High-Probability Filters (Cut Losses, Keep Runners)
+ADX_THRESHOLD = 23
+EMA_GAP_MIN = 12.0
+BODY_RATIO_MIN = 0.62
+CE_RSI_RANGE = (54, 74)
+PE_RSI_RANGE = (26, 46)
+TRADING_START = "09:45"
 TRADING_END = "14:30"
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -106,7 +107,7 @@ def compute_indicators(df_5m, df_15m):
 
 
 # ==========================================
-# 3. BACKTEST ENGINE (DIRECT BREAKOUT + TRAILING SL)
+# 3. BACKTEST ENGINE (SUPER-RUNNER)
 # ==========================================
 def run_backtest():
   print("Fetching 60 days Nifty 5m & 15m data...")
@@ -146,6 +147,10 @@ def run_backtest():
     body_ratio = abs(row["Close"] - row["Open"]) / candle_range
 
     if row["ADX"] < ADX_THRESHOLD or body_ratio < BODY_RATIO_MIN:
+      continue
+
+    ema_gap = abs(row["EMA20"] - row["EMA50"])
+    if ema_gap < EMA_GAP_MIN:
       continue
 
     # 3-Candle Swing Breakout
@@ -217,7 +222,6 @@ def run_backtest():
       if best_pts > max_favorable_pts:
         max_favorable_pts = best_pts
         if max_favorable_pts >= TRAIL_TRIGGER:
-          # Move SL to Cost (0) first, then trail by TRAIL_DISTANCE
           new_sl = max(0.0, max_favorable_pts - TRAIL_DISTANCE)
           if new_sl > current_sl_pts:
             current_sl_pts = new_sl
@@ -254,10 +258,10 @@ def run_backtest():
   best_trade = res_df["net_rs"].max()
 
   summary = (
-      f"🚀 *NIFTY HIGH-PROFIT RUNNER (60 DAYS)*\n"
+      f"🔥 *NIFTY SUPER-RUNNER BACKTEST (60 DAYS)*\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"🔹 *Setup:* Direct Breakout + Trailing SL\n"
-      f"🔹 *Risk:* 15pt SL | *Max Tgt:* 90pt\n"
+      f"🔹 *Setup:* ADX>{ADX_THRESHOLD} + Gap>{EMA_GAP_MIN} + 20pt Trail\n"
+      f"🔹 *Risk:* 15pt SL | *Max Tgt:* 120pt\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
       f"📌 *Total Trades:* {total_trades}\n"
       f"✅ *Wins:* {wins} | ❌ *Losses:* {losses}\n"
