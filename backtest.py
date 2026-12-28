@@ -32,7 +32,6 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 # 2. INDICATOR CALCULATIONS
 # ==========================================
 def compute_indicators(df_5m, df_15m):
-  # --- 5m Indicators ---
   df_5m["EMA20"] = df_5m["Close"].ewm(span=20, adjust=False).mean()
   df_5m["EMA50"] = df_5m["Close"].ewm(span=50, adjust=False).mean()
 
@@ -95,7 +94,6 @@ def compute_indicators(df_5m, df_15m):
       ),
   )
 
-  # Map 15m trend to 5m dataframe safely without lookahead bias
   df_15m_shifted = df_15m[["TREND_15M"]].shift(1)
   df_5m = pd.merge_asof(
       df_5m.sort_index(),
@@ -139,17 +137,14 @@ def run_backtest():
     row = df.iloc[i]
     curr_time = row.name.strftime("%H:%M")
 
-    # Trading window filter
     if not (TRADING_START <= curr_time <= TRADING_END):
       continue
 
-    # Candle body ratio
     candle_range = row["High"] - row["Low"]
     if candle_range == 0:
       continue
     body_ratio = abs(row["Close"] - row["Open"]) / candle_range
 
-    # Check common filters (ADX & Body Ratio)
     if row["ADX"] < ADX_THRESHOLD or body_ratio < BODY_RATIO_MIN:
       continue
 
@@ -160,10 +155,9 @@ def run_backtest():
     signal_side = None
 
     # --- CE SETUP: Descending Trendline (Lower Highs) Breakout ---
-    # Pichhli candles mein lower highs bane hon aur current green candle ne breakout diya ho
     is_ce_trendline = (
         (df["High"].iloc[i - 2] < df["High"].iloc[i - 3])
-        and (row["Close"] > row["High"].iloc[i - 2])
+        and (row["Close"] > df["High"].iloc[i - 2])
         and (row["Close"] > row["Open"])
     )
     if (
@@ -176,7 +170,6 @@ def run_backtest():
       signal_side = "CE"
 
     # --- PE SETUP: Ascending Trendline (Higher Lows) Breakdown ---
-    # Pichhli candles mein higher lows bane hon aur current red candle ne breakdown diya ho
     is_pe_trendline = (
         (df["Low"].iloc[i - 2] > df["Low"].iloc[i - 3])
         and (row["Close"] < df["Low"].iloc[i - 2])
@@ -203,31 +196,28 @@ def run_backtest():
 
     for j in range(i + 1, min(i + 3, len(df) - MAX_HOLD_CANDLES)):
       next_c = df.iloc[j]
-      # Same day check
       if next_c.name.date() != row.name.date():
         break
 
       if signal_side == "CE":
-        # Price pulls back to 50% of breakout candle without breaking breakout low
         if next_c["Low"] <= retrace_spot and next_c["Close"] > row["Low"]:
           entry_idx = j
           entry_spot = retrace_spot
           break
       elif signal_side == "PE":
-        # Price pulls back up to 50% of breakdown candle without breaking breakdown high
         if next_c["High"] >= retrace_spot and next_c["Close"] < row["High"]:
           entry_idx = j
           entry_spot = retrace_spot
           break
 
     if entry_idx is None:
-      continue  # Retracement nahi mila toh trade skip
+      continue
 
     # ==========================================
     # 5. TRADE SIMULATION (1:2 RR & TIME EXIT)
     # ==========================================
-    spot_sl_move = SL_POINTS / DELTA  # 15 / 0.5 = 30 spot points
-    spot_tgt_move = TARGET_POINTS / DELTA  # 30 / 0.5 = 60 spot points
+    spot_sl_move = SL_POINTS / DELTA
+    spot_tgt_move = TARGET_POINTS / DELTA
 
     outcome = "TIME_EXIT"
     pnl_pts = 0.0
@@ -235,7 +225,6 @@ def run_backtest():
 
     for k in range(entry_idx + 1, min(entry_idx + MAX_HOLD_CANDLES + 1, len(df))):
       c = df.iloc[k]
-      # End of day force exit
       if c.name.date() != df.iloc[entry_idx].name.date() or c.name.strftime(
           "%H:%M"
       ) >= "15:15":
