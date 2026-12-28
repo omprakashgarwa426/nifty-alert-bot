@@ -5,7 +5,7 @@ import pandas as pd
 import numpy as np
 from datetime import time
 
-# --- CONFIGURATION (BANK NIFTY + ADX FILTER) ---
+# --- CONFIGURATION (BANK NIFTY FINAL BASELINE) ---
 SYMBOL = "^NSEBANK"
 LOT_SIZE = 30
 SL_POINTS = 35
@@ -19,7 +19,6 @@ MIN_EMA_GAP = 60
 BODY_RATIO_MIN = 0.60
 RSI_CE_MIN, RSI_CE_MAX = 50, 75
 RSI_PE_MIN, RSI_PE_MAX = 25, 45
-ADX_MIN = 20  # Minimum trend strength filter
 
 START_TIME = time(10, 15)
 END_TIME = time(14, 45)
@@ -37,30 +36,6 @@ def compute_rsi(series, period=14):
     loss = (-delta.clip(upper=0)).ewm(alpha=1/period, adjust=False).mean()
     rs = gain / loss
     return 100 - (100 / (1 + rs))
-
-def compute_adx(df, period=14):
-    high = df['High']
-    low = df['Low']
-    close = df['Close']
-
-    plus_dm = high.diff()
-    minus_dm = -low.diff()
-
-    plus_dm = np.where((plus_dm > minus_dm) & (plus_dm > 0), plus_dm, 0.0)
-    minus_dm = np.where((minus_dm > plus_dm) & (minus_dm > 0), minus_dm, 0.0)
-
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-
-    atr = tr.ewm(alpha=1/period, adjust=False).mean()
-    plus_di = 100 * (pd.Series(plus_dm, index=df.index).ewm(alpha=1/period, adjust=False).mean() / atr)
-    minus_di = 100 * (pd.Series(minus_dm, index=df.index).ewm(alpha=1/period, adjust=False).mean() / atr)
-
-    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di)).replace([np.inf, -np.inf], np.nan).fillna(0)
-    adx = dx.ewm(alpha=1/period, adjust=False).mean()
-    return adx
 
 def compute_supertrend(df, period=10, multiplier=3):
     hl2 = (df['High'] + df['Low']) / 2
@@ -109,7 +84,6 @@ def run_backtest():
     df_5m['EMA50'] = df_5m['Close'].ewm(span=EMA_SLOW, adjust=False).mean()
     df_5m['EMA_Gap'] = (df_5m['EMA20'] - df_5m['EMA50']).abs()
     df_5m['RSI'] = compute_rsi(df_5m['Close'], 14)
-    df_5m['ADX'] = compute_adx(df_5m, 14)
     df_5m['Supertrend_Bull'] = compute_supertrend(df_5m, 10, 3)
 
     # Candle Body Ratio
@@ -178,7 +152,7 @@ def run_backtest():
             is_green = row['Close'] > row['Open']
             is_red = row['Close'] < row['Open']
 
-            # CE Condition + ADX > 20
+            # CE Condition
             ce_cond = (
                 is_green and
                 row['Body_Ratio'] >= BODY_RATIO_MIN and
@@ -186,11 +160,10 @@ def run_backtest():
                 row['EMA_Gap'] >= MIN_EMA_GAP and
                 row['Trend_15m'] == 1 and
                 row['Supertrend_Bull'] and
-                (RSI_CE_MIN <= row['RSI'] <= RSI_CE_MAX) and
-                (row['ADX'] > ADX_MIN)
+                (RSI_CE_MIN <= row['RSI'] <= RSI_CE_MAX)
             )
 
-            # PE Condition + ADX > 20
+            # PE Condition
             pe_cond = (
                 is_red and
                 row['Body_Ratio'] >= BODY_RATIO_MIN and
@@ -198,8 +171,7 @@ def run_backtest():
                 row['EMA_Gap'] >= MIN_EMA_GAP and
                 row['Trend_15m'] == -1 and
                 (not row['Supertrend_Bull']) and
-                (RSI_PE_MIN <= row['RSI'] <= RSI_PE_MAX) and
-                (row['ADX'] > ADX_MIN)
+                (RSI_PE_MIN <= row['RSI'] <= RSI_PE_MAX)
             )
 
             if ce_cond:
@@ -217,7 +189,7 @@ def run_backtest():
 
     res_df = pd.DataFrame(trades)
     if res_df.empty:
-        send_telegram("⚠️ *Bank Nifty ADX > 20 Backtest:* No trades found.")
+        send_telegram("⚠️ *Bank Nifty Backtest:* No trades found.")
         return
 
     total_trades = len(res_df)
@@ -226,12 +198,11 @@ def run_backtest():
     net_profit = res_df['PnL_Rs'].sum()
 
     report = (
-        f"📊 *Bank Nifty Backtest (With ADX > 20)*\n"
+        f"📊 *Bank Nifty Backtest (Final Baseline)*\n"
         f"• Period: Last 60 Days (5m)\n"
         f"• Total Trades: *{total_trades}*\n"
         f"• Win Rate: *{win_rate:.2f}%*\n"
-        f"• Net Profit (after ₹50/trade): *₹{net_profit:,.2f}*\n"
-        f"• Baseline (No ADX): 105 trades | 49.52% WR | ₹20,826.86"
+        f"• Net Profit (after ₹50/trade): *₹{net_profit:,.2f}*"
     )
     print(report)
     send_telegram(report)
