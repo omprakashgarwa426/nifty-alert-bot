@@ -3,24 +3,25 @@ import pandas as pd
 import numpy as np
 
 # ==========================================
-# 1. BANK NIFTY PRO-COMBO CONFIGURATION
+# 1. STRICT BANK NIFTY PRO-COMBO CONFIG
 # ==========================================
 SYMBOL = "^NSEBANK"
 LOT_SIZE = 30
-INITIAL_SL = 35.0          # Option SL: 35 pts
-LOCK_PROFIT_AT = 65.0      # +65 pts par +50 pts profit lock
-LOCKED_SL_LEVEL = 50.0
-MAX_TARGET = 200.0         # Max Target: 200 pts
-BROKERAGE_PER_LOT = 50.0   # Per trade round-trip brokerage + taxes
+INITIAL_SL = 40.0          # Option SL: 40 pts (Spike protection)
+LOCK_PROFIT_AT = 70.0      # +70 pts par +55 pts profit lock
+LOCKED_SL_LEVEL = 55.0
+MAX_TARGET = 220.0         # Max Target: 220 pts
+BROKERAGE_PER_LOT = 50.0
 
-# Strategy Filters (Scaled for Bank Nifty)
-ADX_THRESHOLD = 19
-EMA_GAP_MIN = 50.0
-BODY_RATIO_MIN = 0.60
-CE_RSI_RANGE = (50, 75)
-PE_RSI_RANGE = (25, 46)
+# Strict Filters for Bank Nifty
+ADX_THRESHOLD = 25         # Strong momentum only
+EMA_GAP_MIN = 120.0        # Eliminates sideways chop on 50k+ index
+ORB_BUFFER_PTS = 25.0      # Spot buffer above/below ORB High/Low
+BODY_RATIO_MIN = 0.65      # Strong conviction candle
+CE_RSI_RANGE = (55, 75)
+PE_RSI_RANGE = (25, 45)
+MAX_TRADES_PER_DAY = 2     # Prevents over-trading
 
-# Smart Lot Scaling Settings
 SCALE_UP_PROFIT = 10000.0  # Rs 10,000 profit ke baad 2 lots
 
 # ==========================================
@@ -33,7 +34,7 @@ def fetch_and_prepare_data():
     df_5m.index = df_5m.index.tz_convert("Asia/Kolkata")
     df_5m = df_5m.between_time("09:15", "15:25").copy()
 
-    # 15m Resampling for Higher Timeframe Trend
+    # 15m Resampling
     df_15m = df_5m.resample("15min", origin="start_day", offset="15min").agg({
         "Open": "first",
         "High": "max",
@@ -44,7 +45,6 @@ def fetch_and_prepare_data():
     df_15m["EMA50_15m"] = df_15m["Close"].ewm(span=50, adjust=False).mean()
     df_15m["Trend_15m"] = np.where(df_15m["EMA20_15m"] > df_15m["EMA50_15m"], 1, -1)
 
-    # Map 15m trend onto 5m (shifted by 1 to avoid lookahead bias)
     df_5m["Trend_15m"] = df_15m["Trend_15m"].shift(1).reindex(df_5m.index, method="ffill")
 
     # 5m Indicators
@@ -85,7 +85,7 @@ def fetch_and_prepare_data():
     return df_5m.dropna()
 
 # ==========================================
-# 3. BACKTEST ENGINE (ORB + TREND COMBO)
+# 3. STRICT BACKTEST ENGINE
 # ==========================================
 def run_backtest(df):
     trades = []
@@ -95,13 +95,13 @@ def run_backtest(df):
         if len(day_df) < 10:
             continue
 
-        # First 15-min Opening Range (09:15, 09:20, 09:25 candles)
         orb_candles = day_df.between_time("09:15", "09:25")
         if len(orb_candles) < 3:
             continue
         orb_high = orb_candles["High"].max()
         orb_low = orb_candles["Low"].min()
         orb_traded = False
+        daily_trades = 0
 
         in_trade = False
         trade_type = None
@@ -110,8 +110,6 @@ def run_backtest(df):
         entry_time = None
         sl_pts = -INITIAL_SL
         max_pts_reached = 0.0
-
-        # Option Delta approximation (~0.50 for ATM options)
         DELTA = 0.50
 
         for ts, row in day_df.iterrows():
@@ -130,7 +128,6 @@ def run_backtest(df):
 
                 max_pts_reached = max(max_pts_reached, high_opt_pts)
 
-                # Trailing SL Lock Logic
                 if max_pts_reached >= LOCK_PROFIT_AT:
                     sl_pts = max(sl_pts, LOCKED_SL_LEVEL)
 
@@ -160,41 +157,45 @@ def run_backtest(df):
                     in_trade = False
                 continue
 
-            # --- CHECK NEW ENTRY (09:30 to 14:45) ---
-            if t_str < "09:30" or t_str > "14:45":
+            # --- CHECK NEW ENTRY ---
+            if daily_trades >= MAX_TRADES_PER_DAY or t_str < "09:30" or t_str > "14:30":
                 continue
 
             ema_gap = abs(row["EMA20"] - row["EMA50"])
             adx_ok = row["ADX"] >= ADX_THRESHOLD
             body_ok = row["Body_Ratio"] >= BODY_RATIO_MIN
 
-            # ENGINE 1: 15-Min ORB Breakout (09:30 to 11:00)
-            if not orb_traded and "09:30" <= t_str <= "11:00" and body_ok:
-                if row["Close"] > orb_high and CE_RSI_RANGE[0] <= row["RSI"] <= CE_RSI_RANGE[1]:
+            # ENGINE 1: Strict 15-Min ORB Breakout with Spot Buffer (09:30 to 10:45)
+            if not orb_traded and "09:30" <= t_str <= "10:45" and body_ok and adx_ok:
+                if row["Close"] > (orb_high + ORB_BUFFER_PTS) and row["Trend_15m"] == 1 and CE_RSI_RANGE[0] <= row["RSI"] <= CE_RSI_RANGE[1]:
                     in_trade, trade_type, engine_used = True, "CE", "ORB"
                     entry_spot, entry_time = row["Close"], t_str
                     sl_pts, max_pts_reached, orb_traded = -INITIAL_SL, 0.0, True
+                    daily_trades += 1
                     continue
-                elif row["Close"] < orb_low and PE_RSI_RANGE[0] <= row["RSI"] <= PE_RSI_RANGE[1]:
+                elif row["Close"] < (orb_low - ORB_BUFFER_PTS) and row["Trend_15m"] == -1 and PE_RSI_RANGE[0] <= row["RSI"] <= PE_RSI_RANGE[1]:
                     in_trade, trade_type, engine_used = True, "PE", "ORB"
                     entry_spot, entry_time = row["Close"], t_str
                     sl_pts, max_pts_reached, orb_traded = -INITIAL_SL, 0.0, True
+                    daily_trades += 1
                     continue
 
-            # ENGINE 2: Day Trend Continuation (10:15 to 14:45)
-            if "10:15" <= t_str <= "14:45" and adx_ok and ema_gap >= EMA_GAP_MIN and body_ok:
+            # ENGINE 2: Strict Trend Continuation (10:15 to 14:30)
+            if "10:15" <= t_str <= "14:30" and adx_ok and ema_gap >= EMA_GAP_MIN and body_ok:
                 if (row["EMA20"] > row["EMA50"] and row["Trend_15m"] == 1 and
                     row["Close"] > row["EMA20"] and row["Close"] > row["Open"] and
                     CE_RSI_RANGE[0] <= row["RSI"] <= CE_RSI_RANGE[1]):
                     in_trade, trade_type, engine_used = True, "CE", "TREND"
                     entry_spot, entry_time = row["Close"], t_str
                     sl_pts, max_pts_reached = -INITIAL_SL, 0.0
+                    daily_trades += 1
                 elif (row["EMA20"] < row["EMA50"] and row["Trend_15m"] == -1 and
                       row["Close"] < row["EMA20"] and row["Close"] < row["Open"] and
                       PE_RSI_RANGE[0] <= row["RSI"] <= PE_RSI_RANGE[1]):
                     in_trade, trade_type, engine_used = True, "PE", "TREND"
                     entry_spot, entry_time = row["Close"], t_str
                     sl_pts, max_pts_reached = -INITIAL_SL, 0.0
+                    daily_trades += 1
 
     return pd.DataFrame(trades)
 
@@ -202,22 +203,20 @@ def run_backtest(df):
 # 4. GENERATE REPORT
 # ==========================================
 if __name__ == "__main__":
-    print("Fetching 60-day Bank Nifty data...")
+    print("Fetching 60-day Bank Nifty data (STRICT MODE)...")
     df = fetch_and_prepare_data()
     res = run_backtest(df)
 
     if res.empty:
-        print("No trades generated.")
+        print("No trades generated with strict filters.")
     else:
         total_trades = len(res)
         wins = len(res[res["Points"] > 0])
         win_rate = (wins / total_trades) * 100
 
-        # Flat 1 Lot Calculation
         res["Flat_Net_Rs"] = (res["Points"] * LOT_SIZE) - BROKERAGE_PER_LOT
         flat_total_profit = res["Flat_Net_Rs"].sum()
 
-        # Smart Scaling (1 Lot -> 2 Lots after Rs 10,000 profit)
         cum_profit = 0.0
         scaled_profits = []
         for pts in res["Points"]:
@@ -228,22 +227,21 @@ if __name__ == "__main__":
         res["Scaled_Net_Rs"] = scaled_profits
         scaled_total_profit = res["Scaled_Net_Rs"].sum()
 
-        # Max Drawdown (Flat 1 Lot)
         equity = res["Flat_Net_Rs"].cumsum()
         max_dd = (equity - equity.cummax()).min()
 
         orb_pnl = res[res["Engine"] == "ORB"]["Flat_Net_Rs"].sum()
         trend_pnl = res[res["Engine"] == "TREND"]["Flat_Net_Rs"].sum()
 
-        print("\n" + "="*45)
-        print("BANK NIFTY PRO-COMBO (60-DAY BACKTEST REPORT)")
-        print("="*45)
+        print("\n" + "="*48)
+        print("BANK NIFTY STRICT PRO-COMBO (60-DAY REPORT)")
+        print("="*48)
         print(f"Total Trades      : {total_trades}")
         print(f"Win Rate          : {win_rate:.2f}% ({wins}W / {total_trades - wins}L)")
         print(f"ORB Engine PnL    : Rs {orb_pnl:,.2f} ({len(res[res['Engine']=='ORB'])} trades)")
         print(f"Trend Engine PnL  : Rs {trend_pnl:,.2f} ({len(res[res['Engine']=='TREND'])} trades)")
-        print("-" * 45)
+        print("-" * 48)
         print(f"Flat 1-Lot Profit : Rs {flat_total_profit:,.2f}")
         print(f"Smart Scaled PnL  : Rs {scaled_total_profit:,.2f} (2 lots after 10k)")
         print(f"Max Drawdown (1L) : Rs {max_dd:,.2f}")
-        print("="*45)
+        print("="*48)
