@@ -3,15 +3,15 @@ import pandas as pd
 import numpy as np
 
 # ==========================================
-# 1. CONFIGURATION (20,826 STRATEGY + TSL)
+# 1. CONFIGURATION (BANK NIFTY WINNER SETUP)
 # ==========================================
 SYMBOL = "^NSEBANK"
 LOT_SIZE = 30
-INITIAL_SL = 35.0
-BASE_TARGET = 70.0
-BROKERAGE_PER_LOT = 50.0
+INITIAL_SL = 35.0          # Option SL: 35 pts
+TARGET_PTS = 70.0          # Option Target: 70 pts (1:2 RR)
+BROKERAGE_PER_LOT = 50.0   # Per trade round-trip brokerage + taxes
 
-# Strategy Filters (Exact match with 20,826 setup)
+# Strategy Filters
 EMA_GAP_MIN = 60.0
 BODY_RATIO_MIN = 0.60
 CE_RSI_RANGE = (50, 75)
@@ -92,20 +92,18 @@ def fetch_and_prepare_data():
     return df_5m.dropna()
 
 # ==========================================
-# 3. BACKTEST RUNNER (FIXED vs TRAILING SL)
+# 3. BACKTEST EXECUTION
 # ==========================================
-def run_simulation(df, use_trailing=False):
+def run_backtest(df):
     trades = []
     grouped = df.groupby(df.index.date)
     DELTA = 0.50
-    max_tgt = 100.0 if use_trailing else BASE_TARGET
 
     for date, day_df in grouped:
         in_trade = False
         trade_type = None
         entry_spot = 0.0
-        sl_pts = -INITIAL_SL
-        max_pts = 0.0
+        entry_time = None
 
         for ts, row in day_df.iterrows():
             t_str = ts.strftime("%H:%M")
@@ -120,30 +118,34 @@ def run_simulation(df, use_trailing=False):
                     high_pts = (entry_spot - row["Low"]) * DELTA
                     low_pts = (entry_spot - row["High"]) * DELTA
 
-                max_pts = max(max_pts, high_pts)
-
-                # Trailing SL Rules
-                if use_trailing:
-                    if max_pts >= 55.0:
-                        sl_pts = max(sl_pts, 40.0)   # Lock +40 pts at +55
-                    elif max_pts >= 35.0:
-                        sl_pts = max(sl_pts, 2.0)    # Move SL to Cost (+2 pts) at +35
-
                 exit_pts = None
-                if low_pts <= sl_pts:
-                    exit_pts = sl_pts
-                elif high_pts >= max_tgt:
-                    exit_pts = max_tgt
+                exit_reason = None
+
+                if low_pts <= -INITIAL_SL:
+                    exit_pts = -INITIAL_SL
+                    exit_reason = "SL Hit"
+                elif high_pts >= TARGET_PTS:
+                    exit_pts = TARGET_PTS
+                    exit_reason = "Target Hit"
                 elif t_str >= "15:15":
                     exit_pts = curr_pts
+                    exit_reason = "EOD Exit"
 
                 if exit_pts is not None:
                     net_rs = (exit_pts * LOT_SIZE) - BROKERAGE_PER_LOT
-                    trades.append(net_rs)
+                    trades.append({
+                        "Date": date,
+                        "Type": trade_type,
+                        "Entry_Time": entry_time,
+                        "Exit_Time": t_str,
+                        "Points": round(exit_pts, 2),
+                        "Net_Rs": round(net_rs, 2),
+                        "Reason": exit_reason
+                    })
                     in_trade = False
                 continue
 
-            # Entry Check (09:25 to 14:45)
+            # Entry Window (09:25 to 14:45)
             if t_str < "09:25" or t_str > "14:45":
                 continue
 
@@ -156,38 +158,40 @@ def run_simulation(df, use_trailing=False):
                 row["EMA20"] > row["EMA50"] and row["Close"] > row["EMA20"] and
                 row["Close"] > row["Open"] and CE_RSI_RANGE[0] <= row["RSI"] <= CE_RSI_RANGE[1]):
                 in_trade, trade_type = True, "CE"
-                entry_spot, sl_pts, max_pts = row["Close"], -INITIAL_SL, 0.0
+                entry_spot, entry_time = row["Close"], t_str
 
             # PE Entry
             elif (row["ST_Dir"] == -1 and row["Trend_15m"] == -1 and
                   row["EMA20"] < row["EMA50"] and row["Close"] < row["EMA20"] and
                   row["Close"] < row["Open"] and PE_RSI_RANGE[0] <= row["RSI"] <= PE_RSI_RANGE[1]):
                 in_trade, trade_type = True, "PE"
-                entry_spot, sl_pts, max_pts = row["Close"], -INITIAL_SL, 0.0
+                entry_spot, entry_time = row["Close"], t_str
 
-    s = pd.Series(trades)
-    wins = len(s[s > 0])
-    win_rate = (wins / len(s)) * 100 if len(s) > 0 else 0
-    eq = s.cumsum()
-    max_dd = (eq - eq.cummax()).min() if len(s) > 0 else 0
-    return len(s), win_rate, s.sum(), max_dd
+    return pd.DataFrame(trades)
 
 # ==========================================
-# 4. PRINT COMPARISON
+# 4. REPORT OUTPUT
 # ==========================================
 if __name__ == "__main__":
-    print("Running Bank Nifty 60-Day Comparison...")
+    print("Fetching 60-day Bank Nifty data...")
     df = fetch_and_prepare_data()
+    res = run_backtest(df)
 
-    t1, wr1, pnl1, dd1 = run_simulation(df, use_trailing=False)
-    t2, wr2, pnl2, dd2 = run_simulation(df, use_trailing=True)
+    if res.empty:
+        print("No trades generated.")
+    else:
+        total_trades = len(res)
+        wins = len(res[res["Net_Rs"] > 0])
+        win_rate = (wins / total_trades) * 100
+        total_pnl = res["Net_Rs"].sum()
+        eq = res["Net_Rs"].cumsum()
+        max_dd = (eq - eq.cummax()).min()
 
-    print("\n" + "="*54)
-    print("BANK NIFTY (20K STRATEGY): FIXED vs TRAILING SL")
-    print("="*54)
-    print(f"1. FIXED (35 SL / 70 TGT)")
-    print(f"   Trades: {t1} | Win Rate: {wr1:.2f}% | Net PnL: Rs {pnl1:,.2f} | Max DD: Rs {dd1:,.2f}")
-    print("-" * 54)
-    print(f"2. TRAILING SL (+35 -> Cost, +55 -> +40, 100 TGT)")
-    print(f"   Trades: {t2} | Win Rate: {wr2:.2f}% | Net PnL: Rs {pnl2:,.2f} | Max DD: Rs {dd2:,.2f}")
-    print("="*54)
+        print("\n" + "="*48)
+        print("BANK NIFTY FINAL STRATEGY (60-DAY REPORT)")
+        print("="*48)
+        print(f"Total Trades   : {total_trades}")
+        print(f"Win Rate       : {win_rate:.2f}% ({wins}W / {total_trades - wins}L)")
+        print(f"Net Profit     : Rs {total_pnl:,.2f} (1 Lot = 30 Qty)")
+        print(f"Max Drawdown   : Rs {max_dd:,.2f}")
+        print("="*48)
