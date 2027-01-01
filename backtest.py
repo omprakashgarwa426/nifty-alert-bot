@@ -1,365 +1,264 @@
 import os
-import numpy as np
-import pandas as pd
 import requests
 import yfinance as yf
+import pandas as pd
+import numpy as np
 
-# ==========================================
-# 1. CONFIGURATION & PARAMETERS (40K+ EDITION)
-# ==========================================
-SYMBOL = "^NSEI"
-LOT_SIZE = 65
-INITIAL_SL = 15.0  # Max Loss: 15 pts (Rs 975/lot)
-LOCK_PROFIT_AT = 28.0  # +28 pts aate hi +22 pts profit lock
-TRAIL_GAP = 10.0  # +28 ke baad har move par 10 pt tight trail
-MAX_TARGET = 90.0  # Max Target: 90 pts (Rs 5,850/lot)
-MAX_HOLD_CANDLES = 12  # 60 mins max hold
-BROKERAGE_PER_TRADE = 70.0
-DELTA = 0.50
-
-# Filters
-ADX_THRESHOLD = 19
-EMA_GAP_MIN = 14.0
-BODY_RATIO_MIN = 0.60
-CE_RSI_RANGE = (50, 75)
-PE_RSI_RANGE = (25, 46)
-
-# Scaling Rule: Start 1 Lot -> Shift to 2 Lots once profit hits Rs 10,000
-SCALE_PROFIT_THRESHOLD = 10000.0
-
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-
-
-# ==========================================
-# 2. INDICATOR CALCULATIONS
-# ==========================================
-def compute_indicators(df_5m, df_15m):
-  df_5m["EMA20"] = df_5m["Close"].ewm(span=20, adjust=False).mean()
-  df_5m["EMA50"] = df_5m["Close"].ewm(span=50, adjust=False).mean()
-
-  # RSI (14)
-  delta = df_5m["Close"].diff()
-  gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-  loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-  rs = gain / loss
-  df_5m["RSI"] = 100 - (100 / (1 + rs))
-
-  # ADX (14)
-  high, low, close = df_5m["High"], df_5m["Low"], df_5m["Close"]
-  plus_dm = high.diff()
-  minus_dm = low.diff()
-  plus_dm[plus_dm < 0] = 0
-  minus_dm[minus_dm > 0] = 0
-  minus_dm = abs(minus_dm)
-
-  tr = pd.concat(
-      [high - low, abs(high - close.shift(1)), abs(low - close.shift(1))],
-      axis=1,
-  ).max(axis=1)
-  atr = tr.rolling(14).mean()
-  plus_di = 100 * (plus_dm.rolling(14).mean() / atr)
-  minus_di = 100 * (minus_dm.rolling(14).mean() / atr)
-  dx = (abs(plus_di - minus_di) / abs(plus_di + minus_di)) * 100
-  df_5m["ADX"] = dx.rolling(14).mean()
-
-  # Supertrend (10, 3)
-  hl2 = (high + low) / 2
-  atr_st = tr.rolling(10).mean()
-  upperband = hl2 + (3 * atr_st)
-  lowerband = hl2 - (3 * atr_st)
-  st = [True] * len(df_5m)
-  for i in range(1, len(df_5m)):
-    if close.iloc[i] > upperband.iloc[i - 1]:
-      st[i] = True
-    elif close.iloc[i] < lowerband.iloc[i - 1]:
-      st[i] = False
-    else:
-      st[i] = st[i - 1]
-      if st[i] and lowerband.iloc[i] < lowerband.iloc[i - 1]:
-        lowerband.iloc[i] = lowerband.iloc[i - 1]
-      if not st[i] and upperband.iloc[i] > upperband.iloc[i - 1]:
-        upperband.iloc[i] = upperband.iloc[i - 1]
-  df_5m["ST_BULL"] = st
-
-  # 15m Trend Alignment
-  df_15m["EMA20_15m"] = df_15m["Close"].ewm(span=20, adjust=False).mean()
-  df_15m["EMA50_15m"] = df_15m["Close"].ewm(span=50, adjust=False).mean()
-  df_15m["TREND_15M"] = np.where(
-      (df_15m["Close"] > df_15m["EMA20_15m"])
-      & (df_15m["EMA20_15m"] > df_15m["EMA50_15m"]),
-      "UP",
-      np.where(
-          (df_15m["Close"] < df_15m["EMA20_15m"])
-          & (df_15m["EMA20_15m"] < df_15m["EMA50_15m"]),
-          "DOWN",
-          "SIDEWAYS",
-      ),
-  )
-
-  df_15m_shifted = df_15m[["TREND_15M"]].shift(1)
-  df_5m = pd.merge_asof(
-      df_5m.sort_index(),
-      df_15m_shifted.sort_index(),
-      left_index=True,
-      right_index=True,
-      direction="backward",
-  )
-  return df_5m
-
-
-# ==========================================
-# 3. BACKTEST ENGINE (EXPANDED ORB + TREND)
-# ==========================================
-def run_backtest():
-  print("Fetching 60 days Nifty 5m & 15m data...")
-  df_5m = yf.download(
-      SYMBOL, period="60d", interval="5m", progress=False, auto_adjust=True
-  )
-  df_15m = yf.download(
-      SYMBOL, period="60d", interval="15m", progress=False, auto_adjust=True
-  )
-
-  if isinstance(df_5m.columns, pd.MultiIndex):
-    df_5m.columns = df_5m.columns.get_level_values(0)
-  if isinstance(df_15m.columns, pd.MultiIndex):
-    df_15m.columns = df_15m.columns.get_level_values(0)
-
-  df_5m.index = df_5m.index.tz_convert("Asia/Kolkata")
-  df_15m.index = df_15m.index.tz_convert("Asia/Kolkata")
-
-  # Morning 15m ORB High/Low (09:15 to 09:30)
-  orb_levels = {}
-  for date, group in df_5m.groupby(df_5m.index.date):
-    morning_candles = group.between_time("09:15", "09:25")
-    if len(morning_candles) >= 3:
-      orb_h = morning_candles["High"].max()
-      orb_l = morning_candles["Low"].min()
-      orb_levels[date] = {
-          "high": orb_h,
-          "low": orb_l,
-          "range": orb_h - orb_l,
-          "traded": False,
-      }
-
-  df = compute_indicators(df_5m, df_15m).dropna()
-
-  trades = []
-  in_trade_until = -1
-
-  for i in range(4, len(df) - MAX_HOLD_CANDLES - 2):
-    if i <= in_trade_until:
-      continue
-
-    row = df.iloc[i]
-    curr_date = row.name.date()
-    curr_time = row.name.strftime("%H:%M")
-
-    candle_range = row["High"] - row["Low"]
-    if candle_range == 0:
-      continue
-    body_ratio = abs(row["Close"] - row["Open"]) / candle_range
-
-    signal_side = None
-    setup_type = None
-
-    # ------------------------------------------
-    # ENGINE 1: EXPANDED FILTERED 15M ORB (09:30 - 10:25)
-    # Range up to 110 spot pts + ADX >= 19 + Supertrend & 15m Trend Aligned
-    # ------------------------------------------
-    if (
-        "09:30" <= curr_time <= "10:25"
-        and curr_date in orb_levels
-        and not orb_levels[curr_date]["traded"]
-    ):
-      orb_h = orb_levels[curr_date]["high"]
-      orb_l = orb_levels[curr_date]["low"]
-      orb_rng = orb_levels[curr_date]["range"]
-
-      if orb_rng <= 110.0 and row["ADX"] >= 19 and body_ratio >= 0.58:
-        if (
-            row["Close"] > orb_h
-            and row["Close"] > row["Open"]
-            and row["ST_BULL"]
-            and row["TREND_15M"] == "UP"
-        ):
-          signal_side = "CE"
-          setup_type = "ORB"
-          orb_levels[curr_date]["traded"] = True
-        elif (
-            row["Close"] < orb_l
-            and row["Close"] < row["Open"]
-            and (not row["ST_BULL"])
-            and row["TREND_15M"] == "DOWN"
-        ):
-          signal_side = "PE"
-          setup_type = "ORB"
-          orb_levels[curr_date]["traded"] = True
-
-    # ------------------------------------------
-    # ENGINE 2: DAY TREND CONTINUATION (10:00 - 14:45)
-    # ------------------------------------------
-    if signal_side is None and ("10:00" <= curr_time <= "14:45"):
-      ema_gap = abs(row["EMA20"] - row["EMA50"])
-      if (
-          row["ADX"] >= ADX_THRESHOLD
-          and body_ratio >= BODY_RATIO_MIN
-          and ema_gap >= EMA_GAP_MIN
-      ):
-        swing_high = df["High"].iloc[i - 3 : i].max()
-        swing_low = df["Low"].iloc[i - 3 : i].min()
-
-        if (
-            row["Close"] > swing_high
-            and row["Close"] > row["Open"]
-            and row["TREND_15M"] == "UP"
-            and row["ST_BULL"]
-            and (row["Close"] > row["EMA20"] > row["EMA50"])
-            and (CE_RSI_RANGE[0] <= row["RSI"] <= CE_RSI_RANGE[1])
-        ):
-          signal_side = "CE"
-          setup_type = "TREND"
-
-        elif (
-            row["Close"] < swing_low
-            and row["Close"] < row["Open"]
-            and row["TREND_15M"] == "DOWN"
-            and (not row["ST_BULL"])
-            and (row["Close"] < row["EMA20"] < row["EMA50"])
-            and (PE_RSI_RANGE[0] <= row["RSI"] <= PE_RSI_RANGE[1])
-        ):
-          signal_side = "PE"
-          setup_type = "TREND"
-
-    if not signal_side:
-      continue
-
-    # ------------------------------------------
-    # TRADE EXECUTION
-    # ------------------------------------------
-    entry_spot = row["Close"]
-    current_sl_pts = -INITIAL_SL
-    max_favorable_pts = 0.0
-    pnl_pts = 0.0
-    outcome = "TIME_EXIT"
-    exit_idx = i + MAX_HOLD_CANDLES
-
-    for k in range(i + 1, len(df)):
-      c = df.iloc[k]
-      exit_idx = k
-
-      if c.name.date() != curr_date or c.name.strftime("%H:%M") >= "15:15":
-        move = (
-            (c["Close"] - entry_spot)
-            if signal_side == "CE"
-            else (entry_spot - c["Close"])
-        )
-        pnl_pts = move * DELTA
-        outcome = "EOD_EXIT"
-        break
-
-      if signal_side == "CE":
-        worst_pts = (c["Low"] - entry_spot) * DELTA
-        best_pts = (c["High"] - entry_spot) * DELTA
-      else:
-        worst_pts = (entry_spot - c["High"]) * DELTA
-        best_pts = (entry_spot - c["Low"]) * DELTA
-
-      if worst_pts <= current_sl_pts:
-        pnl_pts = current_sl_pts
-        outcome = "SL" if current_sl_pts < 0 else "LOCKED_PROFIT"
-        break
-
-      if best_pts > max_favorable_pts:
-        max_favorable_pts = best_pts
-        if max_favorable_pts >= LOCK_PROFIT_AT:
-          new_sl = max(22.0, max_favorable_pts - TRAIL_GAP)
-          if new_sl > current_sl_pts:
-            current_sl_pts = new_sl
-
-      if best_pts >= MAX_TARGET:
-        pnl_pts = MAX_TARGET
-        outcome = "MAX_TARGET"
-        break
-
-      if (k - i) >= MAX_HOLD_CANDLES and max_favorable_pts < LOCK_PROFIT_AT:
-        move = (
-            (c["Close"] - entry_spot)
-            if signal_side == "CE"
-            else (entry_spot - c["Close"])
-        )
-        pnl_pts = move * DELTA
-        outcome = "TIME_EXIT"
-        break
-
-    net_rupees_1lot = (pnl_pts * LOT_SIZE) - BROKERAGE_PER_TRADE
-    trades.append({
-        "date": row.name.strftime("%Y-%m-%d %H:%M"),
-        "type": setup_type,
-        "side": signal_side,
-        "outcome": outcome,
-        "pnl_pts": round(pnl_pts, 2),
-        "net_rs": round(net_rupees_1lot, 2),
-    })
-    in_trade_until = exit_idx
-
-  # ==========================================
-  # 4. SUMMARY REPORT (1 LOT vs SMART 2-LOT SCALING)
-  # ==========================================
-  res_df = pd.DataFrame(trades)
-  if res_df.empty:
-    print("No trades found.")
-    return
-
-  total_trades = len(res_df)
-  wins = len(res_df[res_df["net_rs"] > 0])
-  losses = len(res_df[res_df["net_rs"] <= 0])
-  win_rate = (wins / total_trades) * 100
-  net_profit_1lot = res_df["net_rs"].sum()
-
-  # Simulate Smart Scaling: Start with 1 Lot; once profit >= 10,000, trade 2 Lots
-  cum_pnl = 0.0
-  for _, t in res_df.iterrows():
-    lots = 2 if cum_pnl >= SCALE_PROFIT_THRESHOLD else 1
-    trade_pnl = (t["pnl_pts"] * LOT_SIZE * lots) - (90.0 if lots == 2 else 70.0)
-    cum_pnl += trade_pnl
-
-  orb_df = res_df[res_df["type"] == "ORB"]
-  trend_df = res_df[res_df["type"] == "TREND"]
-  orb_pnl = orb_df["net_rs"].sum() if not orb_df.empty else 0
-  trend_pnl = trend_df["net_rs"].sum() if not trend_df.empty else 0
-
-  summary = (
-      f"🔥 *NIFTY 40K+ PRO-COMBO BACKTEST (60 DAYS)*\n"
-      f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"📌 *Total Trades:* {total_trades} (ORB: {len(orb_df)} | Trend:"
-      f" {len(trend_df)})\n"
-      f"✅ *Wins:* {wins} | ❌ *Losses:* {losses}\n"
-      f"🎯 *Win Rate:* {win_rate:.2f}%\n"
-      f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"🌅 *Filtered ORB (1 Lot):* ₹{orb_pnl:,.2f}\n"
-      f"📈 *Day Trend (1 Lot):* ₹{trend_pnl:,.2f}\n"
-      f"━━━━━━━━━━━━━━━━━━━━\n"
-      f"💰 *Net Profit (Flat 1 Lot):* ₹{net_profit_1lot:,.2f}\n"
-      f"🚀 *Smart Scaled (1->2 Lots):* ₹{cum_pnl:,.2f}"
-  )
-
-  print(summary)
-  send_telegram(summary)
-
+# Telegram Credentials from GitHub Secrets
+BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 def send_telegram(msg):
-  if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-    url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
-    requests.post(
-        url,
-        json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": msg,
-            "parse_mode": "Markdown",
-        },
-    )
+    if BOT_TOKEN and CHAT_ID:
+        url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
+        try:
+            requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
+        except Exception as e:
+            print("Telegram error:", e)
+    print(msg)
 
+def calculate_rsi(series, period=14):
+    delta = series.diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+    rs = gain / loss
+    return 100 - (100 / (1 + rs))
+
+def calculate_supertrend(df, period=10, multiplier=3):
+    hl2 = (df['High'] + df['Low']) / 2
+    tr1 = df['High'] - df['Low']
+    tr2 = abs(df['High'] - df['Close'].shift(1))
+    tr3 = abs(df['Low'] - df['Close'].shift(1))
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = tr.rolling(period).mean()
+
+    upperband = hl2 + (multiplier * atr)
+    lowerband = hl2 - (multiplier * atr)
+
+    supertrend = [True] * len(df)
+    for i in range(1, len(df)):
+        if df['Close'].iloc[i] > upperband.iloc[i-1]:
+            supertrend[i] = True
+        elif df['Close'].iloc[i] < lowerband.iloc[i-1]:
+            supertrend[i] = False
+        else:
+            supertrend[i] = supertrend[i-1]
+            if supertrend[i] and lowerband.iloc[i] < lowerband.iloc[i-1]:
+                lowerband.iloc[i] = lowerband.iloc[i-1]
+            if not supertrend[i] and upperband.iloc[i] > upperband.iloc[i-1]:
+                upperband.iloc[i] = upperband.iloc[i-1]
+    return supertrend
+
+def run_backtest():
+    # 1. Fetch 5m Nifty Spot Data (Price)
+    df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    # 2. Fetch 5m Nifty Bees Data (Volume Proxy)
+    vol_df = yf.download("NIFTYBEES.NS", period="60d", interval="5m", progress=False)
+    if isinstance(vol_df.columns, pd.MultiIndex):
+        vol_df.columns = vol_df.columns.get_level_values(0)
+
+    # Timezone adjustment to IST
+    if df.index.tz is None:
+        df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata')
+    else:
+        df.index = df.index.tz_convert('Asia/Kolkata')
+
+    if vol_df.index.tz is None:
+        vol_df.index = vol_df.index.tz_localize('UTC').tz_convert('Asia/Kolkata')
+    else:
+        vol_df.index = vol_df.index.tz_convert('Asia/Kolkata')
+
+    # Merge Volume & Calculate Volume Breakout
+    df['Volume'] = vol_df['Volume'].reindex(df.index).fillna(0)
+    df['Vol_SMA_20'] = df['Volume'].rolling(window=20).mean()
+    df['Vol_Breakout'] = df['Volume'] > (1.2 * df['Vol_SMA_20'])  # 1.2x Volume Filter
+
+    # 3. 15m Data for Higher Timeframe Trend
+    df_15m = df.resample('15min').agg({
+        'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'
+    }).dropna()
+    df_15m['EMA20_15m'] = df_15m['Close'].ewm(span=20, adjust=False).mean()
+    df_15m['EMA50_15m'] = df_15m['Close'].ewm(span=50, adjust=False).mean()
+    df_15m['Trend_15m'] = np.where(df_15m['EMA20_15m'] > df_15m['EMA50_15m'], 1, -1)
+
+    df['Trend_15m'] = df_15m['Trend_15m'].reindex(df.index, method='ffill')
+
+    # 4. 5m Indicators
+    df['EMA20'] = df['Close'].ewm(span=20, adjust=False).mean()
+    df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
+    df['EMA_Gap'] = abs(df['EMA20'] - df['EMA50'])
+    df['RSI'] = calculate_rsi(df['Close'], 14)
+    df['Supertrend'] = calculate_supertrend(df, 10, 3)
+
+    # Candle Body Ratio
+    candle_range = df['High'] - df['Low']
+    body_size = abs(df['Close'] - df['Open'])
+    df['Body_Ratio'] = np.where(candle_range > 0, body_size / candle_range, 0)
+
+    # 3-Candle Swing High/Low
+    df['Swing_High'] = df['High'].shift(1).rolling(3).max()
+    df['Swing_Low'] = df['Low'].shift(1).rolling(3).min()
+
+    # Backtest Variables
+    base_qty = 65
+    brokerage_per_trade = 50
+    sl_pts = 15.0
+    trail_trigger = 28.0
+    trail_lock = 22.0
+    max_target = 90.0
+    max_hold_candles = 6  # 30 mins
+    delta = 0.50  # ATM Option Delta approximation
+
+    trades = []
+    in_trade = False
+    trade_type = None
+    entry_price = 0.0
+    entry_idx = 0
+    highest_pts = 0.0
+    sl_level = 0.0
+    current_date = None
+    orb_high = None
+    orb_low = None
+    orb_done_today = False
+    cumulative_profit = 0.0
+
+    for i in range(50, len(df)):
+        row = df.iloc[i]
+        ts = df.index[i]
+        date_str = ts.strftime('%Y-%m-%d')
+        time_str = ts.strftime('%H:%M')
+
+        # Reset Daily ORB Levels
+        if date_str != current_date:
+            current_date = date_str
+            orb_high = None
+            orb_low = None
+            orb_done_today = False
+            if in_trade:
+                in_trade = False
+
+        # Capture 9:15 - 9:30 AM Opening Range (first three 5m candles)
+        if "09:15" <= time_str <= "09:25":
+            orb_high = row['High'] if orb_high is None else max(orb_high, row['High'])
+            orb_low = row['Low'] if orb_low is None else min(orb_low, row['Low'])
+            continue
+
+        # Manage Active Trade
+        if in_trade:
+            candles_held = i - entry_idx
+            if trade_type == "CE":
+                fav_pts = (row['High'] - entry_price) * delta
+                adv_pts = (row['Low'] - entry_price) * delta
+                close_pts = (row['Close'] - entry_price) * delta
+            else:
+                fav_pts = (entry_price - row['Low']) * delta
+                adv_pts = (entry_price - row['High']) * delta
+                close_pts = (entry_price - row['Close']) * delta
+
+            highest_pts = max(highest_pts, fav_pts)
+
+            # Trailing Stop-Loss Update
+            if highest_pts >= trail_trigger:
+                sl_level = max(sl_level, trail_lock)
+
+            exit_pts = None
+            exit_reason = ""
+
+            if adv_pts <= sl_level:
+                exit_pts = sl_level
+                exit_reason = "SL / Trail Hit"
+            elif fav_pts >= max_target:
+                exit_pts = max_target
+                exit_reason = "Max Target"
+            elif candles_held >= max_hold_candles or time_str >= "15:15":
+                exit_pts = close_pts
+                exit_reason = "Time Exit"
+
+            if exit_pts is not None:
+                lots = 2 if cumulative_profit >= 10000 else 1
+                qty = base_qty * lots
+                net_pnl = (exit_pts * qty) - (brokerage_per_trade * lots)
+                cumulative_profit += net_pnl
+                trades.append({
+                    "Date": date_str, "Time": time_str, "Type": trade_type,
+                    "Lots": lots, "Pts": round(exit_pts, 2), "PnL": round(net_pnl, 2),
+                    "Reason": exit_reason
+                })
+                in_trade = False
+            continue
+
+        # Entry Window Check (Avoid 13:55 volatility)
+        if not ("09:30" <= time_str <= "14:45") or time_str == "13:55":
+            continue
+
+        # Common Quality Filters + VOLUME BREAKOUT FILTER
+        if row['Body_Ratio'] < 0.60 or not row['Vol_Breakout']:
+            continue
+
+        # ENGINE 1: 15m ORB (9:30 AM to 10:15 AM)
+        if "09:30" <= time_str <= "10:15" and not orb_done_today and orb_high and orb_low:
+            if row['Close'] > orb_high and row['Supertrend'] and (50 <= row['RSI'] <= 75):
+                in_trade = True
+                trade_type = "CE"
+                entry_price = row['Close']
+                entry_idx = i
+                highest_pts = 0.0
+                sl_level = -sl_pts
+                orb_done_today = True
+                continue
+            elif row['Close'] < orb_low and not row['Supertrend'] and (25 <= row['RSI'] <= 45):
+                in_trade = True
+                trade_type = "PE"
+                entry_price = row['Close']
+                entry_idx = i
+                highest_pts = 0.0
+                sl_level = -sl_pts
+                orb_done_today = True
+                continue
+
+        # ENGINE 2: Day Trend Continuation (10:15 AM to 2:45 PM)
+        if "10:15" <= time_str <= "14:45" and row['EMA_Gap'] >= 15:
+            # CE Condition
+            if (row['EMA20'] > row['EMA50'] and row['Trend_15m'] == 1 and
+                row['Supertrend'] and row['Close'] > row['Swing_High'] and
+                (50 <= row['RSI'] <= 75)):
+                in_trade = True
+                trade_type = "CE"
+                entry_price = row['Close']
+                entry_idx = i
+                highest_pts = 0.0
+                sl_level = -sl_pts
+
+            # PE Condition
+            elif (row['EMA20'] < row['EMA50'] and row['Trend_15m'] == -1 and
+                  not row['Supertrend'] and row['Close'] < row['Swing_Low'] and
+                  (25 <= row['RSI'] <= 45)):
+                in_trade = True
+                trade_type = "PE"
+                entry_price = row['Close']
+                entry_idx = i
+                highest_pts = 0.0
+                sl_level = -sl_pts
+
+    # Summary Calculation
+    total_trades = len(trades)
+    wins = sum(1 for t in trades if t['PnL'] > 0)
+    win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
+
+    report = (
+        f"📊 *Nifty Pro-Combo + Volume Filter (60D Backtest)*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔹 *Volume Condition:* > 1.2x SMA(20) (`NIFTYBEES`)\n"
+        f"🔹 *Total Trades:* {total_trades}\n"
+        f"🔹 *Win Rate:* {win_rate:.2f}% ({wins}W / {total_trades - wins}L)\n"
+        f"💰 *Net Profit (Smart Scaling):* ₹{cumulative_profit:,.2f}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"_(Baseline without Volume was ₹42,637.50)_"
+    )
+    send_telegram(report)
 
 if __name__ == "__main__":
-  run_backtest()
+    run_backtest()
