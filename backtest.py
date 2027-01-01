@@ -165,7 +165,6 @@ def run_backtest():
 
     # ------------------------------------------
     # ENGINE 1: EXPANDED FILTERED 15M ORB (09:30 - 10:25)
-    # Range up to 110 spot pts + ADX >= 19 + Supertrend & 15m Trend Aligned
     # ------------------------------------------
     if (
         "09:30" <= curr_time <= "10:25"
@@ -317,6 +316,12 @@ def run_backtest():
   win_rate = (wins / total_trades) * 100
   net_profit_1lot = res_df["net_rs"].sum()
 
+  # Exit Breakdown Counts
+  max_target_hits = len(res_df[res_df["outcome"] == "MAX_TARGET"])
+  locked_hits = len(res_df[res_df["outcome"] == "LOCKED_PROFIT"])
+  sl_hits = len(res_df[res_df["outcome"] == "SL"])
+  time_eod_hits = len(res_df[res_df["outcome"].isin(["TIME_EXIT", "EOD_EXIT"])])
+
   # Simulate Smart Scaling: Start with 1 Lot; once profit >= 10,000, trade 2 Lots
   cum_pnl = 0.0
   for _, t in res_df.iterrows():
@@ -337,6 +342,12 @@ def run_backtest():
       f"✅ *Wins:* {wins} | ❌ *Losses:* {losses}\n"
       f"🎯 *Win Rate:* {win_rate:.2f}%\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
+      f"📊 *Exit Breakdown:*\n"
+      f"  • Max Target (+90 pts / ₹5,850): *{max_target_hits}*\n"
+      f"  • Trail Lock (+22 pts & above): *{locked_hits}*\n"
+      f"  • SL Hit (-15 pts): *{sl_hits}*\n"
+      f"  • Time / EOD Exit: *{time_eod_hits}*\n"
+      f"━━━━━━━━━━━━━━━━━━━━\n"
       f"🌅 *Filtered ORB (1 Lot):* ₹{orb_pnl:,.2f}\n"
       f"📈 *Day Trend (1 Lot):* ₹{trend_pnl:,.2f}\n"
       f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -350,15 +361,19 @@ def run_backtest():
 
 def send_telegram(msg):
   if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-    url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
-    requests.post(
-        url,
-        json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": msg,
-            "parse_mode": "Markdown",
-        },
-    )
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+      requests.post(
+          url,
+          json={
+              "chat_id": TELEGRAM_CHAT_ID,
+              "text": msg,
+              "parse_mode": "Markdown",
+          },
+          timeout=10,
+      )
+    except Exception as e:
+      print("Telegram error:", e)
 
 
 if __name__ == "__main__":
