@@ -10,7 +10,7 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 def send_telegram(msg):
     if BOT_TOKEN and CHAT_ID:
-        url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
         try:
             requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
         except Exception as e:
@@ -109,24 +109,29 @@ def run_backtest():
     df['Swing_High'] = df['High'].shift(1).rolling(3).max()
     df['Swing_Low'] = df['Low'].shift(1).rolling(3).min()
 
-    # Backtest Variables (No Volume Filter + Fixed 15/30 SL/Target)
+    # Backtest Variables (Original Pro-Combo Trailing SL Setup)
     base_qty = 65
     brokerage_per_trade = 50
     sl_pts = 15.0
-    target_pts = 30.0          # Fixed 1:2 Target (No Trailing SL)
-    max_hold_candles = 6       # 30 mins time exit
-    delta = 0.50               # ATM Option Delta approximation
+    trail_trigger = 28.0
+    trail_lock = 22.0
+    max_target = 90.0
+    max_hold_candles = 6  # 30 mins
+    delta = 0.50          # ATM Option Delta approximation
 
     trades = []
     in_trade = False
     trade_type = None
     entry_price = 0.0
     entry_idx = 0
+    highest_pts = 0.0
+    sl_level = 0.0
     current_date = None
     orb_high = None
     orb_low = None
     orb_done_today = False
     cumulative_profit = 0.0
+    flat_profit = 0.0
 
     for i in range(50, len(df)):
         row = df.iloc[i]
@@ -149,7 +154,7 @@ def run_backtest():
             orb_low = row['Low'] if orb_low is None else min(orb_low, row['Low'])
             continue
 
-        # Manage Active Trade (Fixed SL & Fixed Target)
+        # Manage Active Trade (Trailing SL + Max Target + Time Exit)
         if in_trade:
             candles_held = i - entry_idx
             if trade_type == "CE":
@@ -161,15 +166,21 @@ def run_backtest():
                 adv_pts = (entry_price - row['High']) * delta
                 close_pts = (entry_price - row['Close']) * delta
 
+            highest_pts = max(highest_pts, fav_pts)
+
+            # Trailing Stop-Loss Update
+            if highest_pts >= trail_trigger:
+                sl_level = max(sl_level, trail_lock)
+
             exit_pts = None
             exit_reason = ""
 
-            if adv_pts <= -sl_pts:
-                exit_pts = -sl_pts
-                exit_reason = "SL Hit"
-            elif fav_pts >= target_pts:
-                exit_pts = target_pts
-                exit_reason = "Target Hit"
+            if adv_pts <= sl_level:
+                exit_pts = sl_level
+                exit_reason = "Trail Lock (+22)" if sl_level > 0 else "SL Hit (-15)"
+            elif fav_pts >= max_target:
+                exit_pts = max_target
+                exit_reason = "Max Target (+90)"
             elif candles_held >= max_hold_candles or time_str >= "15:15":
                 exit_pts = close_pts
                 exit_reason = "Time Exit"
@@ -178,7 +189,9 @@ def run_backtest():
                 lots = 2 if cumulative_profit >= 10000 else 1
                 qty = base_qty * lots
                 net_pnl = (exit_pts * qty) - (brokerage_per_trade * lots)
+                flat_pnl = (exit_pts * base_qty) - brokerage_per_trade
                 cumulative_profit += net_pnl
+                flat_profit += flat_pnl
                 trades.append({
                     "Date": date_str, "Time": time_str, "Type": trade_type,
                     "Lots": lots, "Pts": round(exit_pts, 2), "PnL": round(net_pnl, 2),
@@ -191,7 +204,7 @@ def run_backtest():
         if not ("09:30" <= time_str <= "14:45") or time_str == "13:55":
             continue
 
-        # Common Quality Filter (No Volume Filter)
+        # Common Quality Filter
         if row['Body_Ratio'] < 0.60:
             continue
 
@@ -202,6 +215,8 @@ def run_backtest():
                 trade_type = "CE"
                 entry_price = row['Close']
                 entry_idx = i
+                highest_pts = 0.0
+                sl_level = -sl_pts
                 orb_done_today = True
                 continue
             elif row['Close'] < orb_low and not row['Supertrend'] and (25 <= row['RSI'] <= 46):
@@ -209,6 +224,8 @@ def run_backtest():
                 trade_type = "PE"
                 entry_price = row['Close']
                 entry_idx = i
+                highest_pts = 0.0
+                sl_level = -sl_pts
                 orb_done_today = True
                 continue
 
@@ -222,6 +239,8 @@ def run_backtest():
                 trade_type = "CE"
                 entry_price = row['Close']
                 entry_idx = i
+                highest_pts = 0.0
+                sl_level = -sl_pts
 
             # PE Condition
             elif (row['EMA20'] < row['EMA50'] and row['Trend_15m'] == -1 and
@@ -231,23 +250,33 @@ def run_backtest():
                 trade_type = "PE"
                 entry_price = row['Close']
                 entry_idx = i
+                highest_pts = 0.0
+                sl_level = -sl_pts
 
-    # Summary Calculation
+    # Summary & Exit Breakdown Calculation
     total_trades = len(trades)
     wins = sum(1 for t in trades if t['PnL'] > 0)
     win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
 
+    max_target_hits = sum(1 for t in trades if t['Reason'] == "Max Target (+90)")
+    trail_lock_hits = sum(1 for t in trades if t['Reason'] == "Trail Lock (+22)")
+    sl_hits = sum(1 for t in trades if t['Reason'] == "SL Hit (-15)")
+    time_exits = sum(1 for t in trades if t['Reason'] == "Time Exit")
+
     report = (
-        f"📊 *Nifty Pro-Combo (No Volume + Fixed 15/30)*\n"
+        f"📊 *Nifty Pro-Combo (Restored Baseline + Exit Stats)*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔹 *Volume Filter:* None (Removed)\n"
-        f"🔹 *SL / Target:* 15 pts / 30 pts (No Trailing SL)\n"
-        f"🔹 *Window:* 09:30 AM - 02:45 PM\n"
         f"🔹 *Total Trades:* {total_trades}\n"
         f"🔹 *Win Rate:* {win_rate:.2f}% ({wins}W / {total_trades - wins}L)\n"
-        f"💰 *Net Profit (Smart Scaling):* ₹{cumulative_profit:,.2f}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"_(Trailing SL Baseline was ₹42,637.50)_"
+        f"🎯 *Exit Breakdown:*\n"
+        f"  • Max Target (+90 pts): *{max_target_hits}*\n"
+        f"  • Trail Lock (+22 pts): *{trail_lock_hits}*\n"
+        f"  • SL Hit (-15 pts): *{sl_hits}*\n"
+        f"  • Time Exit (30m): *{time_exits}*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💵 *Flat 1-Lot Profit:* ₹{flat_profit:,.2f}\n"
+        f"💰 *Smart Scaled Profit:* ₹{cumulative_profit:,.2f}"
     )
     send_telegram(report)
 
