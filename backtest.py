@@ -10,7 +10,7 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 def send_telegram(msg):
     if BOT_TOKEN and CHAT_ID:
-        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
         try:
             requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
         except Exception as e:
@@ -71,15 +71,10 @@ def calculate_supertrend(df, period=10, multiplier=3):
     return supertrend
 
 def run_backtest():
-    # 1. Fetch 5m Nifty Spot Data (Price)
+    # 1. Fetch 5m Nifty Spot Data
     df = yf.download("^NSEI", period="60d", interval="5m", progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-
-    # 2. Fetch 5m Nifty Bees Data (Volume Proxy)
-    vol_df = yf.download("NIFTYBEES.NS", period="60d", interval="5m", progress=False)
-    if isinstance(vol_df.columns, pd.MultiIndex):
-        vol_df.columns = vol_df.columns.get_level_values(0)
 
     # Timezone adjustment to IST
     if df.index.tz is None:
@@ -87,17 +82,7 @@ def run_backtest():
     else:
         df.index = df.index.tz_convert('Asia/Kolkata')
 
-    if vol_df.index.tz is None:
-        vol_df.index = vol_df.index.tz_localize('UTC').tz_convert('Asia/Kolkata')
-    else:
-        vol_df.index = vol_df.index.tz_convert('Asia/Kolkata')
-
-    # Merge Volume & Calculate Volume Breakout Filter
-    df['Volume'] = vol_df['Volume'].reindex(df.index).fillna(0)
-    df['Vol_SMA_20'] = df['Volume'].rolling(window=20).mean()
-    df['Vol_Breakout'] = df['Volume'] > (1.2 * df['Vol_SMA_20'])
-
-    # 3. 15m Data for Higher Timeframe Trend
+    # 2. 15m Data for Higher Timeframe Trend
     df_15m = df.resample('15min').agg({
         'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'
     }).dropna()
@@ -107,7 +92,7 @@ def run_backtest():
 
     df['Trend_15m'] = df_15m['Trend_15m'].reindex(df.index, method='ffill')
 
-    # 4. 5m Indicators (Pro-Combo Setup)
+    # 3. 5m Indicators (Original Pro-Combo Setup)
     df['EMA20'] = df['Close'].ewm(span=20, adjust=False).mean()
     df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
     df['EMA_Gap'] = abs(df['EMA20'] - df['EMA50'])
@@ -124,7 +109,7 @@ def run_backtest():
     df['Swing_High'] = df['High'].shift(1).rolling(3).max()
     df['Swing_Low'] = df['Low'].shift(1).rolling(3).min()
 
-    # Backtest Variables (Fixed SL & Target, No Trailing SL)
+    # Backtest Variables (No Volume Filter + Fixed 15/30 SL/Target)
     base_qty = 65
     brokerage_per_trade = 50
     sl_pts = 15.0
@@ -202,16 +187,16 @@ def run_backtest():
                 in_trade = False
             continue
 
-        # TRADING WINDOW (09:30 AM to 02:45 PM)
-        if not ("09:30" <= time_str <= "14:45"):
+        # Original Pro-Combo Entry Window (09:30 AM to 02:45 PM, avoiding 13:55)
+        if not ("09:30" <= time_str <= "14:45") or time_str == "13:55":
             continue
 
-        # Common Quality Filter + VOLUME BREAKOUT FILTER
-        if row['Body_Ratio'] < 0.60 or not row['Vol_Breakout']:
+        # Common Quality Filter (No Volume Filter)
+        if row['Body_Ratio'] < 0.60:
             continue
 
-        # ENGINE 1: 15m ORB (09:30 AM onwards)
-        if not orb_done_today and orb_high and orb_low:
+        # ENGINE 1: 15m ORB (09:30 AM to 10:15 AM)
+        if "09:30" <= time_str <= "10:15" and not orb_done_today and orb_high and orb_low:
             if row['Close'] > orb_high and row['Supertrend'] and (50 <= row['RSI'] <= 75):
                 in_trade = True
                 trade_type = "CE"
@@ -227,8 +212,8 @@ def run_backtest():
                 orb_done_today = True
                 continue
 
-        # ENGINE 2: Day Trend Continuation (09:30 AM to 02:45 PM)
-        if row['EMA_Gap'] >= 14.0 and row['ADX'] >= 19:
+        # ENGINE 2: Day Trend Continuation (10:15 AM to 02:45 PM)
+        if "10:15" <= time_str <= "14:45" and row['EMA_Gap'] >= 14.0 and row['ADX'] >= 19:
             # CE Condition
             if (row['EMA20'] > row['EMA50'] and row['Trend_15m'] == 1 and
                 row['Supertrend'] and row['Close'] > row['Swing_High'] and
@@ -253,16 +238,16 @@ def run_backtest():
     win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
 
     report = (
-        f"📊 *Nifty Pro-Combo (Vol Filter + Fixed 15/30 + Till 2:45 PM)*\n"
+        f"📊 *Nifty Pro-Combo (No Volume + Fixed 15/30)*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔹 *Volume Filter:* > 1.2x SMA(20) (`NIFTYBEES`)\n"
+        f"🔹 *Volume Filter:* None (Removed)\n"
         f"🔹 *SL / Target:* 15 pts / 30 pts (No Trailing SL)\n"
         f"🔹 *Window:* 09:30 AM - 02:45 PM\n"
         f"🔹 *Total Trades:* {total_trades}\n"
         f"🔹 *Win Rate:* {win_rate:.2f}% ({wins}W / {total_trades - wins}L)\n"
         f"💰 *Net Profit (Smart Scaling):* ₹{cumulative_profit:,.2f}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"_(Baseline without Volume was ₹42,637.50)_"
+        f"_(Trailing SL Baseline was ₹42,637.50)_"
     )
     send_telegram(report)
 
