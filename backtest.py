@@ -202,8 +202,8 @@ def run_backtest():
                 in_trade = False
             continue
 
-        # FULL DAY TRADING RANGE (09:30 AM to 03:00 PM)
-        if not ("09:30" <= time_str <= "15:00"):
+        # TRADING WINDOW (09:30 AM to 02:45 PM)
+        if not ("09:30" <= time_str <= "14:45"):
             continue
 
         # Common Quality Filter + VOLUME BREAKOUT FILTER
@@ -227,7 +227,7 @@ def run_backtest():
                 orb_done_today = True
                 continue
 
-        # ENGINE 2: Day Trend Continuation (Full Day 09:30 AM to 03:00 PM)
+        # ENGINE 2: Day Trend Continuation (09:30 AM to 02:45 PM)
         if row['EMA_Gap'] >= 14.0 and row['ADX'] >= 19:
             # CE Condition
             if (row['EMA20'] > row['EMA50'] and row['Trend_15m'] == 1 and
@@ -253,11 +253,11 @@ def run_backtest():
     win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
 
     report = (
-        f"📊 *Nifty Pro-Combo (Vol Filter + Fixed 15/30 + Full Day)*\n"
+        f"📊 *Nifty Pro-Combo (Vol Filter + Fixed 15/30 + Till 2:45 PM)*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🔹 *Volume Filter:* > 1.2x SMA(20) (`NIFTYBEES`)\n"
         f"🔹 *SL / Target:* 15 pts / 30 pts (No Trailing SL)\n"
-        f"🔹 *Window:* 09:30 AM - 03:00 PM\n"
+        f"🔹 *Window:* 09:30 AM - 02:45 PM\n"
         f"🔹 *Total Trades:* {total_trades}\n"
         f"🔹 *Win Rate:* {win_rate:.2f}% ({wins}W / {total_trades - wins}L)\n"
         f"💰 *Net Profit (Smart Scaling):* ₹{cumulative_profit:,.2f}\n"
